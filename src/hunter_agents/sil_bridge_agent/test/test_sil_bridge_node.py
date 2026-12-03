@@ -831,7 +831,9 @@ def test_init_kafka_roles_regex_and_channels() -> None:
     roles = [c["role"] for c in FAKES.load_conf_calls]
     assert roles == ["consumer", "producer"]         # 消费者不写生产者键（防 CONFWARN）
     sensor_conf = FAKES.load_conf_calls[0]
-    assert sensor_conf["extra"]["auto.offset.reset"] == "latest"
+    # V0.2.5：earliest（新 Topic 的 offset 0 是 boot 帧）+ 5s 元数据刷新
+    assert sensor_conf["extra"]["auto.offset.reset"] == "earliest"
+    assert sensor_conf["extra"]["topic.metadata.refresh.interval.ms"] == "5000"
     assert sensor_conf["extra"]["enable.auto.commit"] == "true"
     assert FAKES.load_conf_calls[1]["acks"] == "1"
     assert "__properties_path__" not in agent.sensor_consumer.conf

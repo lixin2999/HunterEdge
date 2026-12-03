@@ -5235,3 +5235,75 @@ V1.28.1 起，车辆台账 `vehicle_svc.vehicles.ip_address` 的**唯一写路�
 - `README.md`：版本头；§11.3 契约表后新增 **§11.4「health 心跳上报车辆 IP（V0.2.4）」**（契约、语义、探测/校验口径、开关优先级、失败语义、上线顺序）。
 - `User_Manual.md`：版本头；§6.2 新增「平台车辆列表 IP 列不更新 / 变为 `-`」排障行（含「缺键/留空 = auto」的回滚提醒）；§7 降级策略补一行「IP 探测失败 → 省略 `ip` 键、health 与判活照常」。
 - `Deployment_Guide.md`：版本头；§5.8 增量升级表新增 V0.2.4 行（重编 `data_agent`，验收 `ros2 param get /data_agent health_ip_report` 与 `journalctl` 中 `health.ip 上报地址`）；§7.6 故障表新增 `health.ip` 三行（DLQ 新增 / `health_ip_invalid_ignored` / IP 列不变）。
+
+---
+
+## V0.2.5（Date：2026-12-01）
+
+**主题：SIL 桥接晚启动/中途重启时 `latest` 偏移错过 boot 会话帧（`auto.offset.reset: latest → earliest`）+ 正则订阅 Topic 发现过慢（元数据刷新 300s → 5s）**
+
+### 一、现象与定性
+
+- **现象**：仿真端整场 `control_received=0`、`rejected_frames` 持续上涨，`/viz` 链路卡在 `boot_resends 0~2`、`control_group_id` 不带 sim_id 后缀；车端 ROS 侧话题/频率正常（桥接进程活着、`/chassis/state` `/Odometry` 非 0Hz），但 `journalctl` 里没有 `session active`。
+- **定性（偏移策略与「一次性 Topic + boot 首帧」契约冲突）**：仿真端每轮新建 `carla.{sim_id}.edge_sensor`，**boot 会话帧就是该 Topic 的 offset 0**，且 `session.py` **只认 boot 帧**才会把会话置 active。桥接若**晚于 boot 启动**或**中途重启**，`auto.offset.reset=latest` 会把消费者定位到 Topic 尾部（boot 之后），此后整场都看不到 boot 帧 → 车端 `on_message()` 永远不建会话 → `/cmd_vel` 帧全被拒 → 整场 control=0、`rejected_frames` 持续上涨。这不是业务缺陷，是**初始偏移选错**。
+- **次因（Topic 发现延迟）**：传感器消费者是**正则订阅**（`sensor_topic_regex`），新 sim_id 的新 Topic 只能靠**元数据刷新**才发现；librdkafka 默认 `topic.metadata.refresh.interval.ms=300000`（300 s），而仿真端首帧控制窗口只有 **30 s**——即使偏移正确，元数据未刷新也会整窗吞掉，表现为「桥接起来了但迟迟不消费」。
+
+### 二、变更（`sil_bridge_agent`，纯 Python）
+
+1. `sil_bridge_agent.py::init_kafka()` 传感器消费者 `extra` 增/改两键（注释就地写明 V0.2.5 理由，避免后人改回）：
+
+| 键 | 旧值 | 新值 | 作用 |
+|---|---|---|---|
+| `auto.offset.reset` | `latest` | **`earliest`** | 新 Topic 无已提交 offset 时从 offset 0 消费，**必拿到 boot 会话帧** |
+| `topic.metadata.refresh.interval.ms` | 缺省（300000） | **`5000`** | 正则订阅的新 Topic 在 5 s 内被发现，塞进 30 s 首帧控制窗口 |
+
+不变项：`enable.auto.commit=true`（传感器是易逝数据、无业务续点需求，与指令消费的**手动提交**语义仍严格区分）、`session.timeout.ms=15000`、`max.poll.interval.ms=30000`、控制回传 `acks=1`、事件/health 通道与 topic 命名契约**一律不动**；**不新增任何 ROS 话题/服务/消息**。
+
+2. 单测 `test/test_sil_bridge_node.py::test_init_kafka_roles_regex_and_channels` 断言随之切换（原断言 `latest` 会**主动拦截回退**）：
+
+```python
+assert sensor_conf["extra"]["auto.offset.reset"] == "earliest"
+assert sensor_conf["extra"]["topic.metadata.refresh.interval.ms"] == "5000"
+assert sensor_conf["extra"]["enable.auto.commit"] == "true"
+```
+
+### 三、约束（**上线前务必读**）
+
+- **`earliest` 要求 `sil-bridge` 常驻**：`scripts/sil-bridge.service` 已是 `Restart=on-failure` + `RestartSec=5`，**不要「跑一轮仿真起一次、跑完就 stop」**。`earliest` 只在「该 group 对目标 Topic **无已提交 offset**」时生效：仿真端每轮新 sim_id 的新 Topic 天然无提交 ⇒ 从 boot 帧开始，符合预期；但**若复用同一 `sim_id`（同一物理 Topic）并重置过 offset，会回放历史 Topic 的旧 boot 帧** → 旧 `map_id` 触发错的航点文件装载、旧 `session_id` 让会话判定错乱，症状与本次修复的现象高度相似，极易误判为「修复无效」。
+- **不要用重启桥接来「重放」**：同 Topic 下已自动提交的偏移会照常续用；确需从头消费请换 `group.id` 或在仿真端换 `sim_id` 新建 Topic，不要靠反复 restart 撞运气。
+- **安全红线不变**：实车模式严禁启用 SIL launch / `sil-bridge.service`（双发布者抢话题可致实车误动作）；联调结束 `stop`+`disable` 并确认 `pgrep -af sil_bridge_node` 为空。
+
+### 四、验证与部署
+
+本机单测（无需 ROS/Kafka）：`cd src/hunter_agents/sil_bridge_agent && python -m pytest test -q` → **121 passed**（断言已改为 `earliest` + `5000`，旧实现必挂）。
+
+```bash
+# 车端（纯 Python，symlink 即生效；仍建议显式重编以刷新 install 布局）
+colcon build --symlink-install --packages-select sil_bridge_agent
+sudo cp src/hunter_agents/sil_bridge_agent/scripts/sil-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload
+
+# 联调一轮
+sudo systemctl stop hunter-edge
+ros2 launch hunter_bringup hunter_sil.launch.py
+ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger
+```
+
+### 五、验收口径（下一轮只盯三个锚点）
+
+| # | 锚点 | 期望 |
+|---|---|---|
+| 1 | 仿真端日志 `EdgeLink session boot` | **只有 1 条 INFO**（出现多条 ⇒ 回放了历史旧 boot 帧，见 §三第一条） |
+| 2 | 车端 `journalctl` 过滤 `session active` | **有输出**（桥接确实消费到 boot 帧并建会话） |
+| 3 | 仿真端 `control_received` / `/viz` | **5~10 s 内 > 0**；`boot_resends` 停在 **0~2**；`control_group_id` 带 `sim_id` 后缀 |
+
+补充判读（仍未闭环时按序查，不要跳步）：`control_received` 有值但车不动 → 回退 `User_Manual.md` §11.4 门控链；`control_received=0` 且 `rejected_frames` 上涨 → 车端未 `session active`（锚点 2）；`Topic ... not found in cluster metadata` → 一次性主题未创建，非车端缺陷（见 V0.2.3 附注）。
+
+### 六、文档同步
+
+三册升 **V2.35**（基线 V0.2.5）：
+
+- `README.md`：版本头；§15.9 快速验证新增「V0.2.5 偏移与 Topic 发现」告警块（`earliest` + 5 s 元数据刷新、常驻约束、三锚点验收）。
+- `User_Manual.md`：版本头；§11.4 排查清单补一行「车端无 `session active` ⇒ 桥接晚启动/重启丢 boot 帧（已由 V0.2.5 修复，先确认不重复起停）」；§11.5 链路判读补 `control_received=0` 与 `boot_resends` 的对照。
+- `Deployment_Guide.md`：版本头与变化块；§9.4 起栈步骤补「`sil-bridge` 必须常驻、勿跑一轮起一次」；§9.7 故障表新增两行（`control_received=0` 且无 `session active` / 只有元数据刷新慢导致的迟消费）。
+

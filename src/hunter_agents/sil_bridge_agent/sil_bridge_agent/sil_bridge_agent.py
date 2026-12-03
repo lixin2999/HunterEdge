@@ -342,15 +342,23 @@ class SilBridgeAgent:
         props_path = cfg.get("kafka_properties", DEFAULT_PROPERTIES_PATH)
         bundle_dir = cfg.get("kafka_bundle_dir", DEFAULT_BUNDLE_DIR)
         try:
-            # 传感器消费：latest 偏移（不回放历史会话）+ 自动提交
-            # （传感器是易逝数据，无业务续点需求；与指令消费的手动提交语义不同）
+            # 传感器消费：自动提交（传感器是易逝数据，无业务续点需求；与指令
+            # 消费的手动提交语义不同）。偏移策略与 Topic 发现见下方 V0.2.5 注释。
             sensor_conf = load_conf(
                 properties_path=props_path, bundle_dir=bundle_dir,
                 client_id=f"{self.vehicle_id}-sil-sensor", role="consumer",
                 extra={
                     "group.id": f"{cfg['consumer_group']}-{self.vehicle_id}",
                     "enable.auto.commit": "true",
-                    "auto.offset.reset": "latest",
+                    # V0.2.5：earliest 而非 latest。仿真端每轮新建
+                    # carla.{sim_id}.edge_sensor，boot 会话帧是该 Topic 的 offset 0；
+                    # 桥接晚启动/中途重启时若用 latest，会落在 boot 之后，而
+                    # session.py 只认 boot 帧才会 active，结果是整场 control=0、
+                    # rejected_frames 持续上涨。
+                    "auto.offset.reset": "earliest",
+                    # V0.2.5：正则订阅的新 Topic 靠元数据刷新发现，librdkafka
+                    # 默认 300 s，会把 30 s 的首帧控制窗口整个吞掉。
+                    "topic.metadata.refresh.interval.ms": "5000",
                     "session.timeout.ms": "15000",
                     "max.poll.interval.ms": "30000",
                 })
