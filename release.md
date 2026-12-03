@@ -5644,6 +5644,18 @@ producer 既有连接 14:59:04 首次投递成功、其后 1Hz health 整场无�
 `timeout 8 openssl s_client -connect 192.168.31.35:9093 -cert /etc/hunter/kafka/client-cert.pem -key /etc/hunter/kafka/client-key.pem` 新建连接对照（挂起 ⇒ 新建连接建立层，查中间 NAT/防火墙与 broker accept）；
 `py-spy dump --pid $(pgrep -f sil_bridge_node)` 看 sil-meta 探针挂点；分区 `-` ⇒ 双消费者；`SIL 旧轮警示` ⇒ 启动顺序（先仿真后车端）。
 
+**跟进取证（2026-12-03 16:20 场，车端已部署 V0.2.10，sim-20261203082055-c17d2ea8）——根因再定性：传输层黑洞，软件层排除**：
+
+- 现象：回退按设计触发但每轮 `SIL 元数据回退亦失败（list_topics 超过 3.0s 未返回）`（16:20:16~16:24:42 共 20 次），可见 13 轮冻结、订阅停旧轮 50b6e989；AdminClient 按 ~42s 节拍重建 6 次均无效；降级态未进入（回退从未成功），心跳异常列仍＝元数据查询失败，符合设计。
+- 三条决断证据：① `ss -tnp | grep 9093` 出现 `ESTAB 0 1343 … users:(("data_agent_node",pid=10102,fd=14))`——**Send-Q=1343（≈1 MSS）滞留**：已发数据永不被 ACK，头段无限重传、其余消息堆在 librdkafka 队列（`message.timeout.ms` 未到 ⇒ **无投递失败日志**；上一场「producer 整场健康」的对照不成立，特此更正）；② `timeout 8 openssl s_client` **新建 TLS 握手完全正常**（TLSv1.3、read 3158B、收到 session ticket）⇒ TCP+TLS 建立层正常，挂的是建立之后的 Kafka 请求/响应；③ admin 新句柄、消费者既有连接、data_agent producer **同挂**，而同一 broker 上仿真机自身客户端（同 192.168.31.x 网段、不经 NAT）连接/分区/入组整场正常。
+- 再定性：**车端（192.168.122.41，libvirt NAT 网段）↔ broker（192.168.31.35）之间已建立流的传输层黑洞**：每条连接只活建立后最初几秒的请求/响应（16:20:01 元数据、16:20:04 分区+首帧、16:20:01.97 首次投递均正常），随后所有已建立流报文被黑洞；新建短连接（openssl 握手）仍能过。嫌疑：192.168.122.0/24 → 192.168.31.0/24 路径上 NAT/防火墙 conntrack 状态（超短超时/表满/INVALID 丢包），或 virtio 网卡 checksum/TSO offload 与 NAT 交互。**句柄/重建/回退等软件层全部排除**：V0.2.10 在本场正确报出「两条路均不可用」。
+- 跟进取证顺序：① 车端 `sudo ss -tnp | grep 9093`——本场 ss 有 **11 条无进程归属的 ESTAB**，疑 root systemd 第二套栈残留，先 `pgrep -af sil_bridge_node` + `systemctl list-units --type=service --state=running | grep -Ei 'hunter|sil'` 排除（二选一纪律；**跟进已坐实**：11 条＝ota-agent/remote-agent/vehicle-ingest-agent 三个 root systemd 常驻服务（4+4+3 条 socket），非第二套 sil_bridge，pgrep 单份；且该次快照全部 Send-Q 归 0（含曾 1343 的 data_agent 同 socket）⇒ 黑洞呈窗口性或发送队列已清，须与同时刻桥接日志对照：仍挂＋Send-Q 0 ⇒ 请求被 ACK 但无响应，转 broker 端取证；已自愈 ⇒ 瞬态路径事件）；② 挂起窗口车端 `sudo tcpdump -ni any host 192.168.31.35 and port 9093 -c 400 -w /tmp/sil_stall.pcap`（只有重传无 ACK ⇒ 出向黑洞；请求出去无响应 ⇒ 回程路径），broker 端同抓对照；③ NAT 主机（192.168.122.1）：`sudo conntrack -L -p tcp --dport 9093`、`sudo dmesg | grep -iE 'conntrack|nf_'`、`cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established`；④ offload 对照（可逆）：`sudo ethtool -K <车端网卡> tx off tso off gso off gro off` 后重起栈看已建立流是否活过 60s；⑤ 绕 NAT 对照：桥接跑在直连 192.168.31.x 地址的主机（或桥接/静态路由绕开 NAT），健康 ⇒ NAT 路径坐实。
+- **二次跟进（16:32 证据，整路径/NAT 假设降级）**：① pcap（/tmp/sil_stall.pcap，16:32:13 抓）请求/响应全正常、RTT 2~40ms、无重传，data_agent 38144 同 socket 的 produce/ACK 已恢复 ⇒ 路径至迟 16:32 已自愈，黑洞呈窗口性；② 上行是 **WiFi wlP1p1s0**（非 virtio 有线），virtio offload 假设不成立（ethtool offload off 已作对照试验施加）；③ 三个 root 常驻服务 16:19–16:30 **无任何 kafka/broker/heartbeat/rebalance 报错** ⇒ 其开机建立的连接同走该 WiFi+NAT 却同窗不受影响 ⇒ **整路径黑洞与 NAT conntrack 假设降级**；④ 车端无 conntrack 表（NAT 在默认网关 192.168.122.1 路由侧）。剩两分支：**A 进程内**（元数据请求根本没离开 sil_bridge 进程：librdkafka 队列/探针线程设计问题）vs **B 每流窗口事件**（请求出去但无响应，仅窗口内新建流受影响）。判别器：pcap  grep 桥接端口（38248/38212/46736/38218/38244）有无 Out 请求与 In 响应/ACK；`py-spy dump --pid $(pgrep -f sil_bridge_node)`（`python3 -m pip install --user py-spy`）看探针线程挂点；桥接同时刻日志（手工 launch 看终端；journalctl -u sil-bridge 只有 14:57 前旧 systemd 实例）。
+- **三次跟进（16:50 py-spy 坐实「进程内元数据通道卡死＋探针线程泄漏」）**：① `sudo py-spy dump` 显示 **约 230 条 sil-meta daemon 线程全部堵在 sil_bridge_agent.py:630 的 `client.list_topics(timeout=…)` C 调用**（16:20 起每轮泄漏一条、永不返回——**连 librdkafka 自身 timeout 都不生效**），巡检线程本身健康（在 637 行等 Event）；② `sudo ss` 全部 Send-Q=0（含 admin 现/旧 socket）⇒ 元数据请求不在飞行中；③ 同进程消费者 fetch 每 500ms 正常（16:32 pcap）、其它进程（root 三服务/data_agent/仿真机）整场正常 ⇒ **毒化限定在 sil_bridge 进程内**；④ 由此 V0.2.9 重建与 V0.2.10 回退**结构性无效**：它们在同一被毒化进程里再 spawn 探针，每轮再泄漏一条线程。剩最后一个判别器：同配置**新进程**一次性 `list_topics(timeout=5)`：返回主题 ⇒ 进程内毒化坐实 ⇒ V0.2.11 改**子进程隔离探针**（每轮全新 librdkafka/OpenSSL 状态、超时 kill、父进程零线程泄漏）；仍挂 ⇒ 外部每连接沉默，另议。
+- **四次跟进（16:58 判别器回传，进程内毒化坐实）**：同配置**新进程**一次性 `AdminClient.list_topics(timeout=5)` **OK 0.20s / 319 主题**（最新轮 `sim-20261203082055-c17d2ea0` 的 sensor_data/dlq/vil_state 均在），而桥接进程仍每轮失败 ⇒ 「外部每连接沉默 / NAT 每流窗口」分支排除，毒化限定在 sil_bridge 进程内；据此出 **V0.2.11 子进程隔离探针**（见下一条）。两条 CONFWARN（`metadata.request.timeout.ms` deprecated / `isolation.level` 消费者专属）为预期 stderr 噪声。另更正：live 抓包文件名是 `/tmp/sil_live.pcap`（无 `.pcap0` 后缀），grep 须对该文件；进程内定性下该证据已非必需，仅补证。
+- 同场复发纪律两项：车端栈 16:20:00 起、当轮主题 16:20:55 才建 ⇒ **先仿真后车端第三次违反**（收敛旧轮回放、旧轮警示 0.6s）；**整场未调用 `/auto_mission/start_mapping_cruise`**（auto_mission 停 MAPPING 等待发起）——链路恢复后仍须补发该服务才有 /cmd_vel。
+- 仿真端待问（不阻塞车端定性）：`control_received=0` 但仿真自车有 throttle=0.11 输入、评估速度偏差 9.14 m/s ⇒ 请 HunterSim 侧查 edge_link 缺控制时的 fallback/warmup 驱动逻辑；评估等级 D 为无控制的下游后果。
+
 ### 六、文档同步
 
 三册升 **V2.40**（基线 V0.2.10）：
@@ -5651,3 +5663,69 @@ producer 既有连接 14:59:04 首次投递成功、其后 1Hz health 整场无�
 - `README.md`：版本头；§15.9 新增「V0.2.10 元数据回退（无会话期借消费者既有连接）」告警块；单测数 156→162。
 - `User_Manual.md`：版本头；§11.4 新增第 0h 行（重建后仍每轮元数据失败 + 可见轮次冻结 = 新建连接层挂起，V0.2.10 回退接管）；§11.5 判读表新增 `SIL 元数据回退已启用` / `SIL AdminClient 已恢复` 行。
 - `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（V0.2.9 重建后仍冻结 = 新建 admin 连接层挂起，V0.2.10 回退 + 连接层取证）。
+- 跟进取证（16:20 场，无代码变更、不升版本号）：§五追加「跟进取证」段（Send-Q/openssl/同挂三证据 + 传输层黑洞再定性 + 五步取证）；`User_Manual.md` §11.4 0h 行与 §11.5 新增 `SIL 元数据回退亦失败` 判读行；`Deployment_Guide.md` §9.7 V0.2.10 行、`README.md` §15.9 V0.2.10 告警块各追加跟进定性一句。
+
+## V0.2.11（Date：2026-12-03）
+
+**主题：元数据探针子进程隔离——进程内 list_topics 挂死永久毒化，三套同进程机制（V0.2.8 线程探针 / V0.2.9 句柄重建 / V0.2.10 借消费者）整体退役**
+
+### 一、现象与定性
+
+第四次跟进取证判别器回传（16:58，车端 V0.2.10 仍每轮失败）：同配置**新进程**一次性
+`AdminClient.list_topics(timeout=5)` **0.20s 返回 319 个主题**（最新轮
+`sim-20261203082055-c17d2ea0` 的 sensor_data/dlq/vil_state 均在）。结合三次跟进
+（16:50 py-spy 约 230 条 sil-meta daemon 线程全部堵在 `list_topics` C 调用、
+librdkafka 自身 timeout 不生效；ss 全 Send-Q=0；同进程消费者 fetch 每 500ms 正常、
+其它进程整场正常）：**毒化限定在 sil_bridge 进程内**——进程内 `list_topics` C 调用
+一旦挂起永不返回，此后任何同进程探针（无论新句柄还是借消费者）都再挂并再泄漏一条
+线程；「外部每连接沉默 / NAT 每流窗口」分支排除。首次挂起的触发点仍未明，但子进程
+方案对触发原因免疫：再挂也只死短命子进程。
+
+结论：把元数据查询搬出桥接进程——每轮巡检 spawn **短命子进程**跑 `list_topics`，
+父进程超时硬 kill，零线程/零句柄/零泄漏；三套同进程机制整体退役。
+
+### 二、变更
+
+| 文件 | 变更 |
+| --- | --- |
+| 新增 `sil_bridge_agent/meta_probe.py` | 子进程探针入口：stdin 读 conf JSON（凭据不进 argv），`AdminClient.list_topics(timeout)`；成功 stdout 写 `{"topics":[...]}`，失败写 `{"error":...}` + exit 1（librdkafka 日志走 stderr 不污染 stdout） |
+| `sil_bridge_agent.py` 新增模块级 `run_meta_probe(conf, timeout)` | `subprocess.run([sys.executable, meta_probe.py], input=JSON, timeout=timeout+1)`；`TimeoutExpired` → `TimeoutError("子进程探针超过 X.Xs 未返回（已 kill）")`；非零退出/无 topics → RuntimeError（error JSON 优先，否则 stderr 尾 300 字符） |
+| `sil_bridge_agent.py` `_build_admin_client` → `_build_meta_conf` | 只构建 conf 字典（strip_meta + 剔除消费者专属键 + socket/metadata 超时 3s + 重连退避 500/2000），不再构造 AdminClient；父进程不再 import `confluent_kafka.admin` |
+| `sil_bridge_agent.py` `_metadata_topics` 重写 | 每轮 `self._meta_probe_fn(self._meta_conf, timeout)`；失败 → `_meta_fail_streak += 1` + `SIL 元数据查询失败（…），保持当前订阅`；连续失败后恢复打 `SIL 元数据探针已恢复（子进程隔离，耗时 X.XXs，连续失败 N 轮后）` |
+| `sil_bridge_agent.py` 退役删除 | V0.2.8 daemon 线程探针 + Event 硬截止、V0.2.9 `_rebuild_admin_client`/`_retire_admin_client`、V0.2.10 `_metadata_fallback`/降级态重试节拍；`_discover_sensor_topic` 删除降级态异常列分支 |
+| `DEFAULT_CONFIG` / `sil_bridge_params.yaml` | 移除 `admin_rebuild_after_failures`/`metadata_fallback_timeout_s`/`admin_degraded_retry_rounds`（旧 YAML 残留键被忽略，不升级也能跑）；`topic_discovery_timeout_s: 5.0` 保留（子进程硬截止＝该值 +1s） |
+| `test_sil_bridge_node.py` | 删 13 条旧机制用例（线程 daemon/重建/退役/回退/降级节拍等），新增 7 条子进程用例（硬截止 kill / stdin conf 契约 / child error JSON 面 / conf 收紧 / 恢复收敛 / 失败清零 / 不借消费者等），162→**156** |
+
+### 三、约束
+
+1. **凭据走 stdin JSON**，不进 argv（进程列表可见）；子进程用 `sys.executable` 与父进程同环境，无新增依赖。
+2. 父进程硬截止＝`topic_discovery_timeout_s + 1s`，到期 `subprocess.run` **kill** 子进程；子进程自身另收紧 socket/metadata 超时 3s——双保险，挂死只丢一轮巡检。
+3. 失败语义不变：返回 None 保持当前订阅，不清空可见列表、不碰消费者/控制回传；`_meta_fail_streak` 仅用于恢复日志，不再驱动任何重建/回退动作。
+4. **绝不借消费者句柄**（V0.2.10 约束继承并强化）：元数据通道与消费者彻底物理隔离，会话期/无会话期同一路径，不再有分支。
+5. 本版对「首次挂起触发点」免疫：触发原因再复发也只死短命子进程，父进程零残留；触发点根因排查不再是闭环阻塞项。
+
+### 四、验证与部署
+
+- `python -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **156 passed**；`meta_probe.py` py_compile 通过。
+- 车端：`colcon build --symlink-install --packages-select sil_bridge_agent` 后重启车端栈（systemd 与手工 launch 二选一）。
+- 无新增 ROS 接口、无凭据变更；`setup.py` `find_packages` 自动把 `meta_probe.py` 随包安装，运行时按 `os.path.dirname(__file__)` 定位子进程脚本。
+
+### 五、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | 心跳 `可见 N 轮` 恢复增长 + `SIL 订阅收敛` 换当轮 | 收敛恢复；仍冻结 ⇒ broker 元数据真不可达/ACL 不足（按 `SIL Kafka 客户端错误` 原文判） |
+| 2 | 偶发 `SIL 元数据查询失败（子进程探针 …）` 后出现 `SIL 元数据探针已恢复（子进程隔离，耗时 X.XXs，连续失败 N 轮后）` | 自愈收尾锚点；失败只丢一轮，无线程/句柄残留 |
+| 3 | `py-spy dump --pid $(pgrep -f sil_bridge_node)` **无 sil-meta 线程** | 泄漏退役；仍有成百 sil-meta ⇒ 跑的还是旧版（重编+重启未生效） |
+| 4 | 仅 1 条 `SIL 会话开始` + 仿真端 `control_received` 5~10s 内 >0 | 闭环恢复；首帧 topic 的 sim_id 必须等于当轮；别忘了补 `/auto_mission/start_mapping_cruise` |
+
+退役锚点（V0.2.11 起不再出现，出现 ⇒ 旧版仍在跑）：`SIL AdminClient 已重建` / `SIL AdminClient 已恢复` / `SIL 元数据回退已启用` / `SIL 元数据回退亦失败`。
+纪律项不变：先仿真后车端（本场第三次违反）；`SIL 分区已分配：-` ⇒ 同 group 双消费者二选一；链路恢复后必须补 `start_mapping_cruise` 才有 /cmd_vel。
+
+### 六、文档同步
+
+三册升 **V2.41**（基线 V0.2.11）：
+
+- `README.md`：版本头；§15.9 新增「V0.2.11 元数据探针子进程隔离」告警块（V0.2.10 块尾以四次跟进闭环）；单测数 162→156。
+- `User_Manual.md`：版本头；§11.4 新增第 0i 行（V0.2.11 子进程探针失败语义 + 退役锚点清单）；§11.5 新增 `SIL 元数据探针已恢复` 行，V0.2.9/V0.2.10 四锚点行标注退役。
+- `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（V0.2.11 子进程隔离 + 退役锚点），V0.2.10 行尾以四次跟进闭环。

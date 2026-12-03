@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -917,18 +918,21 @@ NEW_ROUND = "carla.sim-20261203112128-bbbbbbbb.edge_sensor"
 OLD_SIM = "sim-20261130090000-aaaaaaaa"      # 与 OLD_ROUND 同轮次的 sim_id
 
 
-def _preset_admin(*topics):
-    """造一个「启动瞬间 broker 上已有这些主题」的 AdminClient 类。
+def _set_view(agent, *topics):
+    """注入探针缝：让本轮子进程探针返回指定可见主题（V0.2.11）。"""
+    agent._meta_probe_fn = lambda conf, timeout: list(topics)
 
-    ``init_kafka()`` 在构造消费者后立刻查元数据，因此预置视图只能发生在构造期
-    （用例 monkeypatch ``mod.AdminClient`` 到它）。
-    """
-    class _Preset(FakeAdminClient):
-        def __init__(self, conf=None):
-            super().__init__(conf)
-            self.topics = dict.fromkeys(topics)
 
-    return _Preset
+def _set_probe_error(agent, exc):
+    """注入探针失败（挂死/退出码/ACL 等统一以异常表达）。"""
+    def _boom(conf, timeout):
+        raise exc
+    agent._meta_probe_fn = _boom
+
+
+def _preset_probe(*topics):
+    """预置 init_kafka 期的视图（用例 monkeypatch ``mod.run_meta_probe``）。"""
+    return lambda conf, timeout: list(topics)
 
 
 def test_discovery_converges_to_latest_round() -> None:
@@ -938,14 +942,13 @@ def test_discovery_converges_to_latest_round() -> None:
     覆盖航点文件、历史积压堵住当轮数据。收敛靠 sim_id 内嵌的 14 位时间戳
     （定宽字符串字典序 = 时间序，不受两侧时区差影响）。
 
-    V0.2.7：可见主题来自**独立 AdminClient**（不再借消费消费者的句柄）。
+    V0.2.11：可见主题来自**子进程隔离探针**（父进程不持任何元数据句柄）。
     """
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False                            # 停掉 discovery 线程自动巡检
     consumer = agent.sensor_consumer
-    agent.admin_client.topics = {OLD_ROUND: None, NEW_ROUND: None,
-                                 "carla.%s.edge_control" % SIM: None}
+    _set_view(agent, OLD_ROUND, NEW_ROUND, "carla.%s.edge_control" % SIM)
     assert agent._discover_sensor_topic() == NEW_ROUND
     assert consumer.subscribed == [NEW_ROUND]        # 从正则改为实名订阅
     assert set(agent._visible_sensor_topics) == {OLD_ROUND, NEW_ROUND}
@@ -961,7 +964,7 @@ def test_discovery_keeps_regex_when_nothing_visible() -> None:
     assert agent.init_kafka() is True
     agent.running = False
     consumer = agent.sensor_consumer
-    agent.admin_client.topics = {"hunter.HUNTER-001.health": None}
+    _set_view(agent, "hunter.HUNTER-001.health")
     consumer.subscribed = []
     assert agent._discover_sensor_topic() == ""
     assert consumer.subscribed == []
@@ -977,7 +980,7 @@ def test_discovery_keeps_regex_when_nothing_visible() -> None:
 # 永远 control_received=0。下面几条用例锁住「启动就实名」「查不到才正则」。
 def test_init_kafka_subscribes_named_topic_when_visible(monkeypatch, caplog) -> None:
     """启动时看得见轮次 → 直接实名订阅最新一轮，**从不**走过正则。"""
-    monkeypatch.setattr(mod, "AdminClient", _preset_admin(OLD_ROUND, NEW_ROUND))
+    monkeypatch.setattr(mod, "run_meta_probe", _preset_probe(OLD_ROUND, NEW_ROUND))
     agent = _agent()
     with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
         assert agent.init_kafka() is True
@@ -997,11 +1000,10 @@ def test_init_kafka_subscribes_named_topic_when_visible(monkeypatch, caplog) -> 
 
 def test_init_kafka_falls_back_to_regex_when_admin_fails(monkeypatch, caplog) -> None:
     """元数据查询失败（ACL/集群）不得阻止启动：退回正则并明说原因。"""
-    class _Broken(FakeAdminClient):
-        def list_topics(self, timeout=None):
-            raise RuntimeError("metadata timeout")
+    def _broken(conf, timeout):
+        raise RuntimeError("metadata timeout")
 
-    monkeypatch.setattr(mod, "AdminClient", _Broken)
+    monkeypatch.setattr(mod, "run_meta_probe", _broken)
     agent = _agent()
     with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
         assert agent.init_kafka() is True
@@ -1031,7 +1033,7 @@ def test_converge_retires_stale_session_and_zeroes_old_control() -> None:
     old_topic = "carla.%s.edge_control" % OLD_SIM
     assert _frames(agent.control_producer)[-1]["linear_x"] == 2.0
 
-    agent.admin_client.topics = {OLD_ROUND: None, NEW_ROUND: None}
+    _set_view(agent, OLD_ROUND, NEW_ROUND)
     assert agent._discover_sensor_topic() == NEW_ROUND
     assert agent.session.active is False             # 旧轮次已停
     assert agent._boot_logged_sim == ""              # 下一轮 boot 重新报会话开始
@@ -1118,13 +1120,14 @@ def test_discovery_heartbeat_reports_state(caplog) -> None:
     assert "分区=1" in text and "会话=%s" % OLD_SIM in text
 
 
-def test_discovery_uses_consumer_when_admin_unavailable(caplog) -> None:
-    """缺 confluent_kafka.admin 时退化为消费消费者的元数据（不得发现不了）。"""
+def test_missing_meta_conf_keeps_current_subscription(caplog) -> None:
+    """探针 conf 缺失（Kafka 未接入）时不得清空可见证据/改订阅。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
-    agent.admin_client = None                        # 模拟无 admin 依赖
-    agent.sensor_consumer.topics = {OLD_ROUND: None}
+    agent._meta_conf = None
+    agent._sensor_topic = OLD_ROUND
+    agent._visible_sensor_topics = [OLD_ROUND]
     with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
         assert agent._discover_sensor_topic() == OLD_ROUND
     assert agent._visible_sensor_topics == [OLD_ROUND]
@@ -1137,7 +1140,7 @@ def test_metadata_failure_keeps_current_subscription(caplog) -> None:
     agent.running = False
     agent._subscribe_topic(TOPIC)
     agent._visible_sensor_topics = [TOPIC]
-    agent.admin_client.raise_on_list = RuntimeError("metadata timeout")
+    _set_probe_error(agent, RuntimeError("metadata timeout"))
     with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
         assert agent._discover_sensor_topic() == TOPIC
     assert agent._visible_sensor_topics == [TOPIC]
@@ -1145,12 +1148,12 @@ def test_metadata_failure_keeps_current_subscription(caplog) -> None:
     assert "保持当前订阅" in text
 
 
-def test_admin_client_drops_consumer_only_keys() -> None:
-    """AdminClient 配置里混入消费者专属键会 CONFWARN / _INVALID_ARG——必须剔除。"""
+def test_meta_conf_drops_consumer_only_keys() -> None:
+    """探针 conf 里混入消费者专属键会 CONFWARN / _INVALID_ARG——必须剔除。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
-    conf = agent.admin_client.conf
+    conf = agent._meta_conf
     for key in mod.CONSUMER_ONLY_KEYS:
         assert key not in conf
     assert conf["bootstrap.servers"] == "fake:9092"
@@ -1164,47 +1167,78 @@ def test_admin_client_drops_consumer_only_keys() -> None:
 # 旧轮（当轮主题 19 s 后才创建）；会话 2.9 s 就收到 stop。之后巡检线程再无任何输出
 # ——心跳、静默自检、收敛日志全无，进程却还活着（卡在 list_topics）。整场因此只剩
 # "无会话 + 静默"，看起来像车端死了。下面几条锁住：巡检卡死不得再带走进度可观测性。
-class _HungAdmin(FakeAdminClient):
-    """元数据查询永不按预期返回（模拟 mTLS 下的 list_topics 挂起）。"""
-
-    def list_topics(self, timeout=None):
-        time.sleep(3.0)
-        return super().list_topics(timeout)
-
-
-def test_metadata_hard_deadline_frees_discovery_thread(caplog) -> None:
-    """一次挂死的元数据查询只丢一轮巡检，不得卡住巡检（否则换轮次能力一并丢失）。"""
+def test_metadata_hard_deadline_kills_subprocess(caplog, monkeypatch) -> None:
+    """探针挂死：父进程硬截止 kill 子进程，只丢一轮巡检，父进程零线程残留。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
     before = agent._discovery_round
-    agent.admin_client = _HungAdmin()
+    killed = []
+
+    def _hang(cmd, **kwargs):
+        killed.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    monkeypatch.setattr(mod.subprocess, "run", _hang)
     agent.config["topic_discovery_timeout_s"] = 0.1
     agent._sensor_topic = TOPIC
     agent._visible_sensor_topics = [TOPIC]
     started = time.time()
     with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
         assert agent._discover_sensor_topic() == TOPIC
-    assert time.time() - started < 2.0                # 硬截止生效（而非等满 3s）
+    assert time.time() - started < 2.0                # 硬截止生效（而非等满挂死时长）
+    assert killed and abs(killed[0] - 1.1) < 1e-6     # timeout+1 传给 subprocess.run
     assert agent._visible_sensor_topics == [TOPIC]     # 查询失败不清空可见证据
     assert agent._discovery_round == before + 1       # 但仍算"完成一轮"（ago 判据）
+    assert not [t for t in threading.enumerate() if t.name == "sil-meta"]
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "保持当前订阅" in text and "未返回" in text
     assert "SIL 元数据查询失败" in text
 
 
-def test_metadata_probe_thread_is_daemon() -> None:
-    """探针必须 daemon：卡死的查询不得阻塞 Ctrl+C 收尾（补零速会被 SIGKILL 吞掉）。"""
+def test_probe_runs_in_subprocess_with_conf_via_stdin(monkeypatch) -> None:
+    """探针必须走独立子进程：conf 走 stdin JSON、硬截止 timeout+1、父进程零句柄。"""
+    calls = {}
+
+    def _run(cmd, **kwargs):
+        calls["cmd"] = cmd
+        calls["input"] = kwargs.get("input")
+        calls["timeout"] = kwargs.get("timeout")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"topics": [TOPIC]}).encode("utf-8"), stderr=b"")
+
+    monkeypatch.setattr(mod.subprocess, "run", _run)
     agent = _agent()
-    try:
-        agent._list_topics_with_deadline(_HungAdmin(), 0.05)
-    except TimeoutError:
-        pass
-    else:
-        raise AssertionError("硬截止未生效：TimeoutError 未被抛出")
-    probes = [t for t in threading.enumerate() if t.name == "sil-meta"]
-    assert probes, "探针线程应已创建"
-    assert all(t.daemon for t in probes)
+    assert agent.init_kafka() is True
+    agent.running = False
+    assert agent._metadata_topics() == [TOPIC]
+    assert calls["cmd"][0] == sys.executable
+    assert calls["cmd"][1].endswith("meta_probe.py")
+    assert calls["timeout"] == agent.config["topic_discovery_timeout_s"] + 1.0
+    payload = json.loads(calls["input"].decode("utf-8"))
+    assert payload["__timeout__"] == agent.config["topic_discovery_timeout_s"]
+    assert "group.id" not in payload                  # 消费者专属键已剔除
+    assert not [t for t in threading.enumerate() if t.name == "sil-meta"]
+
+
+def test_probe_child_error_json_surfaces_as_failure(caplog, monkeypatch) -> None:
+    """子进程退出码 1 + error JSON：父进程记失败并保持现状（不炸收敛）。"""
+    def _run(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout=json.dumps({"error": "KafkaError: broker down"}).encode("utf-8"),
+            stderr=b"")
+
+    monkeypatch.setattr(mod.subprocess, "run", _run)
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    agent._sensor_topic = TOPIC
+    agent._visible_sensor_topics = [TOPIC]
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        assert agent._discover_sensor_topic() == TOPIC
+    assert agent._visible_sensor_topics == [TOPIC]
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "子进程探针退出码 1" in text and "KafkaError" in text
 
 
 def test_heartbeat_ticks_independently_of_discovery(caplog) -> None:
@@ -1254,7 +1288,7 @@ def test_stop_frame_wakes_discovery_and_explains_wait(caplog) -> None:
     assert agent.init_kafka() is True
     agent.running = False
     agent._sensor_topic = OLD_ROUND
-    agent.admin_client.topics = {OLD_ROUND: None}
+    _set_view(agent, OLD_ROUND)
     _boot(agent, sim_id=OLD_SIM, topic=OLD_ROUND)
     agent.on_message(_env("session", b"", {"phase": "stop", "sim_id": OLD_SIM}), OLD_ROUND)
     assert agent._rediscover_evt.is_set()          # 巡检线程会被立即唤醒
@@ -1497,214 +1531,83 @@ def test_boot_waypoints_copy_failure_does_not_break_link() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AdminClient 自愈（V0.2.9）
+# 子进程隔离探针（V0.2.11）
 # ---------------------------------------------------------------------------
-# 2026-12-03 现场（第二轮）：硬截止保住了巡检线程，但挂死的 admin 句柄从未被重建——
-# 每轮 list_topics 超时、可见 11 轮一直不变，桥接永久绑死旧轮，仿真端
-# control_received=0。下面几条锁住：连续失败必须重建、重建后收敛必须恢复、
-# 旧句柄析构不得在巡检/主线程跑。
-def test_admin_conf_tightens_socket_and_metadata_timeout() -> None:
-    """admin 必须收紧自身超时：默认 60s socket 超时会在 mTLS 挂起时拖死 broker 线程。"""
+# 2026-12-03 现场（第四轮，py-spy 坐实）：进程内 list_topics C 调用一旦挂起永不
+# 返回，V0.2.8 硬截止每轮泄漏一条永久阻塞 daemon 线程（30 分钟约 230 条），V0.2.9
+# 同进程重建句柄与 V0.2.10 借消费者句柄均结构性无效——毒化限定在本进程（同配置
+# 新进程一次性探针 0.2s 成功）。V0.2.11 改短命子进程探针：每轮全新状态、超时直接
+# kill、父进程零线程零句柄零泄漏。下面几条锁住恢复收敛与失败语义。
+def test_meta_conf_tightens_socket_and_metadata_timeout() -> None:
+    """探针 conf 必须收紧自身超时：默认 60s socket 超时会在 mTLS 挂起时拖满。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
-    conf = agent._admin_base_conf or {}
+    conf = agent._meta_conf or {}
     assert conf.get("socket.timeout.ms") == "3000"
     assert conf.get("metadata.request.timeout.ms") == "3000"
     assert "group.id" not in conf          # 消费者专属键仍须剔除
 
 
-def test_admin_rebuilt_after_consecutive_metadata_failures(caplog) -> None:
-    """挂死 admin 连续失败达阈值（3）必须重建；未达阈值不得动旧句柄。"""
+def test_probe_recovery_restores_round_convergence(caplog) -> None:
+    """连续探针失败后一旦成功：收敛必须恢复（实名订阅换轮次，不重启进程）。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("list_topics 挂起")
-    agent.admin_client = hung
-    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
-        assert agent._metadata_topics() is None
-        assert agent._metadata_topics() is None
-        assert agent.admin_client is hung          # 2 次未达阈值，保留旧句柄
-        assert agent._metadata_topics() is None    # 第 3 次连续失败 → 重建
-    assert agent.admin_client is not hung
-    assert isinstance(agent.admin_client, FakeAdminClient)
-    text = "\n".join(r.getMessage() for r in caplog.records)
-    assert "SIL AdminClient 已重建" in text
-
-
-def test_rebuilt_admin_restores_round_convergence() -> None:
-    """重建后收敛必须恢复：新句柄看见新一轮 → 实名订阅换轮次（不重启进程）。"""
-    agent = _agent()
-    assert agent.init_kafka() is True
-    agent.running = False
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("挂起")
-    agent.admin_client = hung
+    _set_probe_error(agent, TimeoutError("子进程探针超过 6.0s 未返回（已 kill）"))
     agent._sensor_topic = OLD_ROUND
     for _ in range(3):
         assert agent._metadata_topics() is None
-    assert agent.admin_client is not hung
-    agent.admin_client.topics = {OLD_ROUND: None, NEW_ROUND: None}
-    assert agent._discover_sensor_topic() == NEW_ROUND
+    _set_view(agent, OLD_ROUND, NEW_ROUND)
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent._discover_sensor_topic() == NEW_ROUND
     assert agent.sensor_consumer.subscribed == [NEW_ROUND]
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 元数据探针已恢复" in text
 
 
 def test_metadata_success_resets_failure_streak() -> None:
-    """偶发单次失败不得累积成重建（成功即清零）。"""
+    """偶发单次失败不得累积成误报「已恢复」（成功即清零）。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
-    flaky = FakeAdminClient()
-    flaky.topics = {TOPIC: None}
-    agent.admin_client = flaky
-    flaky.raise_on_list = TimeoutError("一次")
+    _set_probe_error(agent, TimeoutError("一次"))
     assert agent._metadata_topics() is None
-    flaky.raise_on_list = None
+    _set_view(agent, TOPIC)
     assert agent._metadata_topics() == [TOPIC]     # 成功清零
-    flaky.raise_on_list = TimeoutError("又一次")
+    assert agent._meta_fail_streak == 0
+    _set_probe_error(agent, TimeoutError("又一次"))
     assert agent._metadata_topics() is None
-    assert agent.admin_client is flaky             # 1+1 不连续，不触发重建
+    assert agent._meta_fail_streak == 1            # 1+1 不连续，不误报恢复
 
 
-def test_admin_rebuild_disabled_by_config() -> None:
-    """admin_rebuild_after_failures<=0 关闭重建（保留旧句柄，只报查询失败）。"""
-    agent = _agent(admin_rebuild_after_failures=0)
-    assert agent.init_kafka() is True
-    agent.running = False
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("挂起")
-    agent.admin_client = hung
-    for _ in range(5):
-        assert agent._metadata_topics() is None
-    assert agent.admin_client is hung
-
-
-def test_retired_admin_dropped_in_daemon_thread() -> None:
-    """旧句柄析构必须在 daemon 线程跑（rd_kafka_destroy 可能等挂死的 broker 线程）。"""
-    agent = _agent()
-    dropped = []
-
-    class _Old:
-        def __del__(self):
-            dropped.append((threading.current_thread().name,
-                            threading.current_thread().daemon))
-
-    old = _Old()
-    gate = agent._retire_admin_client(old)
-    del old                      # 调用方先交还引用
-    gate.set()                   # 放行退役线程做最后一次 del（析构必在 daemon）
-    deadline = time.time() + 2.0
-    while time.time() < deadline and not dropped:
-        time.sleep(0.02)
-    assert dropped, "旧句柄应已被退役线程析构"
-    assert dropped[0] == ("sil-admin-retire", True)
-
-
-# ---------------------------------------------------------------------------
-# 元数据回退（V0.2.10）
-# ---------------------------------------------------------------------------
-# 2026-12-03 现场（第三轮）：V0.2.9 重建按期触发，但**新句柄**的 list_topics 仍每轮
-# 超时、可见 12 轮冻结——挂的是「新建 admin 连接」这一层，而消费者既有连接（group
-# 心跳保活）整场收发正常。下面几条锁住：无会话期回退必须借既有连接、会话期绝不借、
-# 降级态跳过 admin 并按节拍重试、空视图不得改订阅。
-def test_metadata_fallback_via_consumer_when_admin_hung(caplog) -> None:
-    """admin 挂死且无会话：回退借消费者既有连接拿到视图，并进入降级态。"""
+def test_probe_never_borrows_consumer_handle() -> None:
+    """探针不得借消费者句柄（V0.2.10 已退役）：poll 不得被元数据查询排队。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("新建连接挂起")
-    agent.admin_client = hung
-    agent.sensor_consumer.topics = {OLD_ROUND: None, NEW_ROUND: None}
-    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
-        visible = agent._metadata_topics()
-    assert set(visible or []) == {OLD_ROUND, NEW_ROUND}
-    assert agent._admin_degraded is True
-    assert hung.calls == 1                      # 回退接管后不再每轮挂探针
-    text = "\n".join(r.getMessage() for r in caplog.records)
-    assert "SIL 元数据回退已启用" in text
+
+    class _NoBorrow(FakeConsumer):
+        def list_topics(self, timeout=None):
+            raise AssertionError("元数据探针不得借消费者句柄")
+
+    agent.sensor_consumer = _NoBorrow()
+    _set_view(agent, OLD_ROUND)
+    assert agent._metadata_topics() == [OLD_ROUND]
 
 
-def test_metadata_fallback_not_used_while_session_active() -> None:
-    """会话期绝不借消费者句柄（阻塞 poll 会触发断流误判），保留 V0.2.9 重建路径。"""
+def test_probe_failure_while_session_active_keeps_subscription() -> None:
+    """会话期探针失败：保持订阅与会话（子进程等待不碰消费者 poll）。"""
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False
     _boot(agent)
-
-    class _NoBorrow(FakeConsumer):
-        def list_topics(self, timeout=None):
-            raise AssertionError("会话期不得借消费者句柄查元数据")
-
-    agent.sensor_consumer = _NoBorrow()
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("挂起")
-    agent.admin_client = hung
-    assert agent._metadata_topics() is None
-    assert agent._admin_degraded is False
-
-
-def test_degraded_skips_admin_until_retry_round() -> None:
-    """降级态跳过 admin（不再每轮挂探针/重建），按节拍重试；成功即解除降级。"""
-    agent = _agent(admin_degraded_retry_rounds=3)
-    assert agent.init_kafka() is True
-    agent.running = False
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("挂起")
-    agent.admin_client = hung
-    agent.sensor_consumer.topics = {OLD_ROUND: None}
-    assert agent._metadata_topics() == [OLD_ROUND]      # 首轮失败→回退接管
-    recovered = FakeAdminClient()
-    recovered.topics = {OLD_ROUND: None, NEW_ROUND: None}
-    agent.admin_client = recovered
-    for _ in range(2):                                  # 节拍 1/2：跳过 admin
-        assert agent._metadata_topics() == [OLD_ROUND]
-    assert recovered.calls == 0
-    assert agent._metadata_topics() == [OLD_ROUND, NEW_ROUND]   # 节拍 3：重试
-    assert recovered.calls == 1
-    assert agent._admin_degraded is False
-
-
-def test_degraded_retry_failure_stays_degraded() -> None:
-    """重试仍失败：留在降级态继续走回退，不得把收敛一起丢掉。"""
-    agent = _agent(admin_degraded_retry_rounds=1)
-    assert agent.init_kafka() is True
-    agent.running = False
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("挂起")
-    agent.admin_client = hung
-    agent.sensor_consumer.topics = {OLD_ROUND: None}
-    assert agent._metadata_topics() == [OLD_ROUND]
-    assert agent._metadata_topics() == [OLD_ROUND]      # 重试 admin 失败→再回退
-    assert hung.calls == 2
-    assert agent._admin_degraded is True
-
-
-def test_metadata_fallback_disabled_by_config() -> None:
-    """metadata_fallback_timeout_s<=0 关闭回退（只报查询失败，不借消费者）。"""
-    agent = _agent(metadata_fallback_timeout_s=0)
-    assert agent.init_kafka() is True
-    agent.running = False
-    hung = FakeAdminClient()
-    hung.raise_on_list = TimeoutError("挂起")
-    agent.admin_client = hung
-    agent.sensor_consumer.topics = {NEW_ROUND: None}
-    assert agent._metadata_topics() is None
-    assert agent._admin_degraded is False
-
-
-def test_fallback_empty_view_keeps_current_subscription() -> None:
-    """既有连接也看不见任何主题＝无证据：保持现状，不得清空可见列表/改订阅。"""
-    agent = _agent()
-    assert agent.init_kafka() is True
-    agent.running = False
     agent._subscribe_topic(TOPIC)
     agent._visible_sensor_topics = [TOPIC]
-    agent.admin_client.raise_on_list = RuntimeError("挂起")
+    _set_probe_error(agent, TimeoutError("挂起"))
     assert agent._discover_sensor_topic() == TOPIC
     assert agent._visible_sensor_topics == [TOPIC]
-    assert agent._admin_degraded is False
+    assert agent.session.active is True
 
 
 # ---------------------------------------------------------------------------

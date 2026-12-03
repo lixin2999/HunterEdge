@@ -53,6 +53,7 @@ import logging
 import math
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -116,13 +117,6 @@ except ImportError:
     HAS_KAFKA = False
 
 try:
-    from confluent_kafka.admin import AdminClient
-    HAS_ADMIN = True
-except ImportError:
-    HAS_ADMIN = False
-    AdminClient = None
-
-try:
     from hunter_kafka.client import make_producer
     from hunter_kafka.config import (
         DEFAULT_BUNDLE_DIR,
@@ -156,7 +150,7 @@ EVENT_LEVEL_BY_TYPE = {
 SENSOR_TOPIC_REGEX = r"^carla\..+\.edge_sensor$"
 
 #: 只属于消费者的配置键：交给 AdminClient 会打 ``CONFWARN``（个别版本直接
-#: ``_INVALID_ARG``）。发现线程建独立 admin 客户端时必须剔除。
+#: ``_INVALID_ARG``）。构建子进程探针 conf 时必须剔除（V0.2.11）。
 CONSUMER_ONLY_KEYS = (
     "group.id", "enable.auto.commit", "auto.offset.reset", "session.timeout.ms",
     "max.poll.interval.ms", "topic.metadata.refresh.interval.ms", "error_cb",
@@ -191,17 +185,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # 并终止旧会话），同时把「看不见 Topic」「拿不到分区」两种完全静默的失败点名。
     "topic_discovery_interval_s": 5.0,
     "topic_discovery_timeout_s": 5.0,
-    # V0.2.9：AdminClient 自愈——连续这么多次元数据失败后退役旧句柄、重建 admin
-    # 连接（挂死的 librdkafka 句柄不会自己恢复，复用会让可见轮次冻结、换轮次能力
-    # 丢失）。<=0 关闭重建。admin 自身 socket/metadata 超时收紧内置于代码（3s）。
-    "admin_rebuild_after_failures": 3,
-    # V0.2.10：元数据回退——admin 查询失败且**无会话**时改借传感器消费者的既有
-    # 连接查元数据（group 心跳保活的那条连接；现场证明新建 admin 连接挂起时既有
-    # 连接仍收发正常）。<=0 关闭回退。会话期不借（会阻塞 poll 触发断流误判）。
-    "metadata_fallback_timeout_s": 2.0,
-    # 回退降级态下每这么多个巡检轮次重试一次 AdminClient（成功即切回 admin 并
-    # 解除降级）：既不永久放弃 admin，也不每轮重建/挂探针。
-    "admin_degraded_retry_rounds": 12,
+    # V0.2.11：元数据探针改**子进程隔离**（meta_probe.py）：每轮巡检 spawn 短命
+    # 子进程查一次 list_topics，超时父进程直接 kill——零线程、零句柄、零泄漏。
+    # 现场 py-spy 证明进程内 list_topics 一旦挂起永不返回（自身 timeout 不生效），
+    # V0.2.8 线程探针硬截止 / V0.2.9 连续失败重建句柄 / V0.2.10 无会话借消费者
+    # 三套同进程机制全部退役；对应配置键 admin_rebuild_after_failures /
+    # metadata_fallback_timeout_s / admin_degraded_retry_rounds 一并移除（旧 YAML
+    # 残留键被忽略）。
     # 发现线程心跳：不产出时现场无法区分「没变化」与「线程已死」（V0.2.6 教训）。
     "discovery_heartbeat_s": 60.0,
     "silence_warn_interval_s": 30.0,
@@ -249,6 +239,38 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def run_meta_probe(conf: Dict[str, Any], timeout: float) -> List[str]:
+    """V0.2.11：在**独立子进程**里查一次 ``list_topics``，返回主题名列表。
+
+    子进程为同目录 ``meta_probe.py``：conf 走 stdin JSON（凭据不进 argv），
+    ``subprocess.run(timeout=timeout+1)`` 到期直接 kill 子进程——父进程
+    **零线程、零句柄、零泄漏**；子进程内 librdkafka 即使再挂死也随进程消失，
+    下一轮全新子进程不受本进程状态影响（现场证明毒化限定在进程内）。
+    失败抛 TimeoutError / RuntimeError，由调用方记日志并保持现状。
+    """
+    payload = dict(conf)
+    payload["__timeout__"] = float(timeout)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_probe.py")
+    try:
+        proc = subprocess.run(
+            [sys.executable, script],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout + 1.0)
+    except subprocess.TimeoutExpired:
+        # run() 已 kill 子进程：挂死的 librdkafka 随进程消失，父进程无残留
+        raise TimeoutError("子进程探针超过 %.1fs 未返回（已 kill）" % (timeout + 1.0))
+    out = (proc.stdout or b"").decode("utf-8", "replace").strip()
+    try:
+        data = json.loads(out) if out else {}
+    except ValueError:
+        data = {}
+    if proc.returncode != 0 or "topics" not in data:
+        err = data.get("error") or (proc.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+        raise RuntimeError("子进程探针退出码 %s：%s" % (proc.returncode, err or "无输出"))
+    return list(data["topics"])
+
+
 class SilBridgeAgent:
     """SIL 桥接 Agent（Kafka 收发线程 + ROS 节点）。"""
 
@@ -287,7 +309,8 @@ class SilBridgeAgent:
         self._stale_logged = False
 
         # ── 订阅收敛与静默自检（V0.2.6 / V0.2.7）──
-        self.admin_client: Any = None      # 独立元数据客户端（不参与消费）
+        self._meta_conf: Optional[Dict[str, Any]] = None   # 子进程探针 conf 快照（V0.2.11）
+        self._meta_probe_fn = run_meta_probe               # 可注入探针缝（单测用）
         self._sensor_topic = ""           # 已收敛到的实名 Topic（空 = 仍用正则）
         self._visible_sensor_topics: List[str] = []
         self._assigned_partitions = 0     # 由 on_assign / on_revoke 维护
@@ -299,15 +322,10 @@ class SilBridgeAgent:
         # 已打过「会话开始」的 sim_id：仿真端会重发 boot，不能每帧都打一条 INFO
         self._boot_logged_sim = ""
 
-        # ── AdminClient 自愈（V0.2.9）──
-        # 硬截止（V0.2.8）只保证巡检线程不死，不保证挂死的客户端恢复：同一个
-        # admin_client 的 list_topics 首次挂起后后续每轮都超时，可见轮次永久冻结
-        # （现场：可见 11 轮一直不变）。连续失败达阈值重建新连接，旧句柄 daemon 退役。
+        # ── 子进程隔离探针（V0.2.11）──
+        # 连续失败计数只用于「探针已恢复」日志：每轮子进程天然全新，无需重建
+        # 句柄/降级重试（V0.2.8~V0.2.10 三套同进程自愈机制已退役）。
         self._meta_fail_streak = 0
-        self._admin_base_conf: Optional[Dict[str, Any]] = None
-        # V0.2.10：admin 不可用期间的降级态（回退走消费者既有连接）与重试节拍
-        self._admin_degraded = False
-        self._degraded_rounds = 0
 
         # ── 巡检可观测性（V0.2.8）──
         # V0.2.7 的心跳由巡检线程自己在循环体末尾打，于是它**只能证明「输出过」**：
@@ -424,36 +442,23 @@ class SilBridgeAgent:
         conf["error_cb"] = self._on_consumer_error
         return conf
 
-    def _build_admin_client(self, sensor_conf: Dict[str, Any]) -> Any:
-        """独立 AdminClient（只做 list_topics，**不参与消费**）。
+    def _build_meta_conf(self, sensor_conf: Dict[str, Any]) -> Dict[str, Any]:
+        """子进程探针 conf 快照：剔除消费者专属键 + 收紧自身超时（V0.2.11）。
 
-        为何不能直接用消费消费者的 ``list_topics()``：两者共用同一个客户端句柄，
-        元数据查询最长会等 ``topic_discovery_timeout_s``，消费线程的 ``poll()`` 只能
-        排队。2026-12-03 现场的表现是「首轮收敛后发现线程再无任何输出」——分不清是
-        真的没变化还是线程卡死/已死。独立连接把这个耦合从根上切掉。
-
-        消费者专属键必须剔除（见 ``CONSUMER_ONLY_KEYS``）；``error_cb`` 也不挂，
-        admin 的失败由 ``list_topics`` 异常体现。构建失败返回 None，发现退回旧路径。
+        不再在父进程建 AdminClient（进程内句柄正是毒化载体）：conf 走 stdin
+        交给 ``meta_probe.py``，由子进程自建 AdminClient。消费者专属键必须剔除
+        （见 ``CONSUMER_ONLY_KEYS``）；librdkafka 默认 socket.timeout.ms=60s 会把
+        mTLS 挂起拖满，收紧到 3s 让子进程快速放弃（metadata.request.timeout.ms
+        在新版 librdkafka 已 deprecated，保留兼容）。
         """
-        if not HAS_ADMIN:
-            return None
         conf = strip_meta(sensor_conf)
         for key in CONSUMER_ONLY_KEYS:
             conf.pop(key, None)
-        # V0.2.9：收紧 admin 自身超时。librdkafka 默认 socket.timeout.ms=60s：
-        # mTLS 下连接/元数据挂起时 broker 线程被拖满 60s，list_topics(timeout)
-        # 截不断它（硬截止只能放弃结果、救不活句柄）。收紧到 3s 让底层快速放弃
-        # 并重连自愈，下一轮巡检即可用上恢复后的连接。
         conf["socket.timeout.ms"] = "3000"
         conf["metadata.request.timeout.ms"] = "3000"
         conf["reconnect.backoff.ms"] = "500"
         conf["reconnect.backoff.max.ms"] = "2000"
-        self._admin_base_conf = dict(conf)   # 连续失败重建用的配置快照
-        try:
-            return AdminClient(conf)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("SIL AdminClient 构建失败（发现退化为消费消费者查询）：%s", exc)
-            return None
+        return conf
 
     def init_kafka(self) -> bool:
         """建传感器消费者（先收敛后订阅）+ 控制生产者 + 事件生产者。
@@ -492,7 +497,7 @@ class SilBridgeAgent:
                     "max.poll.interval.ms": "30000",
                 })
             self.sensor_consumer = Consumer(self._consumer_conf(sensor_conf))
-            self.admin_client = self._build_admin_client(sensor_conf)
+            self._meta_conf = self._build_meta_conf(sensor_conf)
             # ⚠ V0.2.7：**先收敛、后订阅**。V0.2.6 是「先按正则订阅、再由发现线程
             #   收敛」，而正则 + earliest 在收敛前的几秒里已经把 broker 上堆积的
             #   全部历史轮次从 offset 0 回放了一遍：旧 boot 帧先到 → 会话被旧 sim_id
@@ -554,8 +559,8 @@ class SilBridgeAgent:
         threading.Thread(target=self.kafka_loop, name="sil-sensor", daemon=True).start()
         threading.Thread(target=self.producer_loop, name="sil-producer", daemon=True).start()
         threading.Thread(target=self.watchdog_loop, name="sil-watchdog", daemon=True).start()
-        # 单独一条发现线程：list_topics() 是阻塞 IO（默认 5s 超时），放进看门狗会
-        # 把断流判定一起卡住；它同时负责静默自检与「新一轮仿真换了 sim_id」的跟踪。
+        # 单独一条发现线程：元数据探针是阻塞的子进程等待（硬截止 timeout+1s），放进
+        # 看门狗会把断流判定一起卡住；它同时负责静默自检与「新一轮仿真换了 sim_id」的跟踪。
         threading.Thread(target=self.discovery_loop, name="sil-discovery", daemon=True).start()
         return True
 
@@ -610,163 +615,39 @@ class SilBridgeAgent:
         logger.debug("SIL 分区已收回：%d 个（同 group 可能有第二个消费者）",
                      len(list(partitions or ())))
 
-    def _list_topics_with_deadline(self, client: Any, timeout: float) -> Any:
-        """给 ``list_topics`` 套**硬截止**（V0.2.8）。
-
-        2026-12-03 现场：巡检线程在第一次巡检之后再也没有任何输出（心跳、静默自检、
-        收敛日志全无），而进程还活着——即卡在 ``list_topics`` 里。巡检线程一旦被一次
-        元数据查询带走，新一轮仿真出现时就没有人去收敛，整场只剩「无会话 + 静默」。
-
-        为何不用 ``ThreadPoolExecutor``：它的工作线程**非 daemon** 且解释器退出时会被
-        join —— 一次卡死的查询会让 Ctrl+C 收尾（补零速）永远等不到，最终被 SIGKILL，
-        正是 systemd ``TimeoutStopSec`` 里最坏的形态。这里用 daemon 线程 + Event：
-        卡住的线程随进程消失，收尾逻辑不受牵连。
-        """
-        box: Dict[str, Any] = {}
-        done = threading.Event()
-
-        def _work() -> None:
-            try:
-                box["md"] = client.list_topics(timeout=timeout)
-            except Exception as exc:  # noqa: BLE001  交调用方归类
-                box["err"] = exc
-            finally:
-                done.set()
-
-        threading.Thread(target=_work, name="sil-meta", daemon=True).start()
-        if not done.wait(timeout + 1.0):
-            raise TimeoutError("list_topics 超过 %.1fs 未返回" % (timeout + 1.0))
-        if "err" in box:
-            raise box["err"]
-        return box.get("md")
-
+    # ------------------------------------------------------------------
+    # V0.2.11：子进程隔离元数据探针
+    # ------------------------------------------------------------------
     def _metadata_topics(self) -> Optional[List[str]]:
-        """broker 可见主题名（AdminClient 优先，缺依赖时才退回消费消费者）。
+        """broker 可见主题名；失败返回 None（调用方保持现状，不清空可见列表）。
 
-        返回 ``None`` 表示**查询失败**（保持现状，不清空可见列表），与「查询成功但
-        一个都没有」（返回 ``[]``）必须区分：后者才是 ACL / 另一个集群的证据。
+        与「查询成功但一个都没有」（返回 ``[]``）必须区分：后者才是 ACL / 另一个
+        集群的证据。
 
-        V0.2.8：查询走 :meth:`_list_topics_with_deadline`，卡死只丢一轮巡检，不再
-        把巡检线程（以及心跳/自检/换轮次能力）一起带走。
-
-        V0.2.10：admin 失败且无会话时走 :meth:`_metadata_fallback`（消费者既有
-        连接）；降级态下跳过 admin、每 ``admin_degraded_retry_rounds`` 轮重试一次。
+        V0.2.11：查询跑在**短命子进程**里（:func:`run_meta_probe`），每轮全新
+        librdkafka/OpenSSL 状态，超时父进程直接 kill 子进程。现场证据（2026-12-03
+        16:50 py-spy）：进程内 ``list_topics`` C 调用一旦挂起就**永不返回**（连
+        librdkafka 自身 timeout 都不生效），V0.2.8 硬截止每轮泄漏一条永久阻塞的
+        daemon 线程（30 分钟约 230 条），V0.2.9 同进程重建句柄与 V0.2.10 借消费者
+        句柄均结构性无效——毒化限定在本进程（同配置新进程一次性探针 0.2s 成功）。
+        故线程探针 / 重建句柄 / 借消费者三套同进程机制全部退役，父进程不再持有
+        任何元数据句柄与探针线程。
         """
-        if self._admin_degraded:
-            self._degraded_rounds += 1
-            retry_every = int(self.config.get("admin_degraded_retry_rounds", 12))
-            if retry_every <= 0 or self._degraded_rounds < retry_every:
-                return self._metadata_fallback()
-            self._degraded_rounds = 0      # 本轮重试 admin；成败都重新计节拍
-        client = self.admin_client or self.sensor_consumer
-        if client is None:
+        if self._meta_conf is None:
             return None
         timeout = float(self.config.get("topic_discovery_timeout_s", 5.0))
+        started = time.time()
         try:
-            metadata = self._list_topics_with_deadline(client, timeout)
+            topics = self._meta_probe_fn(self._meta_conf, timeout)
         except Exception as exc:  # noqa: BLE001  元数据查不到不等于消费失败
+            self._meta_fail_streak += 1
             logger.warning("SIL 元数据查询失败（%s），保持当前订阅", exc)
-            self._note_metadata_failure()
-            return self._metadata_fallback()
+            return None
+        if self._meta_fail_streak:
+            logger.info("SIL 元数据探针已恢复（子进程隔离，耗时 %.2fs，连续失败 %d 轮后）",
+                        time.time() - started, self._meta_fail_streak)
         self._meta_fail_streak = 0
-        if self._admin_degraded:
-            self._admin_degraded = False
-            self._degraded_rounds = 0
-            logger.info("SIL AdminClient 已恢复：元数据查询切回 admin 连接（回退解除）")
-        return list(getattr(metadata, "topics", {}) or {})
-
-    def _metadata_fallback(self) -> Optional[List[str]]:
-        """V0.2.10：admin 元数据失败后，借传感器消费者**既有连接**查元数据。
-
-        2026-12-03 现场（第三轮）：V0.2.9 重建按期触发，但**新句柄**的 list_topics
-        仍每轮超时、可见轮次冻结——挂的是「新建 admin 连接/其元数据请求」这一层，
-        不是句柄层；而消费者既有连接（group 心跳保活）与 producer 既有连接整场
-        收发正常。无会话期消费者句柄上没有实时传感器流，list_topics 占用 poll
-        至多回退超时时长也无副作用；**会话期绝不借**（阻塞 poll 会触发断流误判
-        停发 ROS 帧），那条路径保留 V0.2.9 重建自愈。
-
-        只采纳**非空**视图：既有连接也一个主题都看不见时按「无证据」处置（返回
-        None 保持现状），与查询失败同口径，不得清空可见列表/改订阅。
-        """
-        timeout = float(self.config.get("metadata_fallback_timeout_s", 2.0))
-        consumer = self.sensor_consumer
-        if timeout <= 0.0 or consumer is None or self.session.active:
-            return None
-        try:
-            metadata = self._list_topics_with_deadline(consumer, timeout)
-        except Exception as exc:  # noqa: BLE001  回退也失败＝两条路都不可用
-            logger.warning("SIL 元数据回退亦失败（%s）：admin 与消费者既有连接均不可用", exc)
-            return None
-        topics = list(getattr(metadata, "topics", {}) or {})
-        if not topics:
-            return None
-        if not self._admin_degraded:
-            self._admin_degraded = True
-            self._degraded_rounds = 0
-            self._meta_fail_streak = 0   # 回退已接管收敛，停止无会话期的重建风暴
-            logger.warning(
-                "SIL 元数据回退已启用：AdminClient 不可用，改借传感器消费者既有连接查询"
-                "（仅无会话期；每 %d 轮巡检重试 admin）",
-                int(self.config.get("admin_degraded_retry_rounds", 12)))
         return topics
-
-    def _note_metadata_failure(self) -> None:
-        """V0.2.9：连续失败达阈值重建 AdminClient。
-
-        硬截止（V0.2.8）解决「巡检线程被一次挂死查询带走」，但挂死的 librdkafka
-        句柄本身不会恢复：复用同一个 admin_client 会让后续每次 list_topics 都挂起，
-        可见轮次冻结、换轮次能力实质丢失（2026-12-03 现场：可见 11 轮一直不变、
-        每轮报元数据查询失败，整场绑死旧轮）。连续失败后重建，不重启进程即恢复
-        收敛；偶发单次失败不触发重建。
-        """
-        self._meta_fail_streak += 1
-        threshold = int(self.config.get("admin_rebuild_after_failures", 3))
-        if threshold <= 0 or self._meta_fail_streak < threshold:
-            return
-        self._meta_fail_streak = 0
-        self._rebuild_admin_client()
-
-    def _rebuild_admin_client(self) -> None:
-        """退役旧句柄并按配置快照重建 admin 连接（V0.2.9）。"""
-        old = self.admin_client
-        self.admin_client = None
-        if old is not None:
-            gate = self._retire_admin_client(old)
-            del old          # 调用方先交还引用，再放行退役线程做最后一次 del
-            gate.set()
-        if self._admin_base_conf is None or not HAS_ADMIN:
-            logger.warning("SIL AdminClient 重建跳过（无配置快照或缺依赖），发现沿用消费消费者查询")
-            return
-        try:
-            self.admin_client = AdminClient(dict(self._admin_base_conf))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("SIL AdminClient 重建失败（发现退化为消费消费者查询）：%s", exc)
-            return
-        logger.warning("SIL AdminClient 已重建（元数据连续失败达阈值）：旧句柄 daemon 退役，下一轮巡检用新连接")
-
-    def _retire_admin_client(self, old: Any) -> threading.Event:
-        """daemon 线程退役旧句柄（V0.2.9）：rd_kafka_destroy 可能等挂死的 broker
-        线程，不得在巡检/主线程跑（与 V0.2.8 不用 ThreadPoolExecutor 同类坑）。
-
-        所有权交接必须确定：调用方与退役线程各持一份引用时，「谁后 del 谁析构」
-        是竞态——析构可能落回调用方线程。故退役线程先等 gate，调用方 del 完自己的
-        引用后 set，最后一次 del（触发析构）必然在 daemon 线程。挂死的探针线程若
-        仍持有引用，析构推迟到该线程结束——同样是 daemon，不牵连收尾。
-        """
-        gate = threading.Event()
-        box = [old]
-
-        def _drop() -> None:
-            gate.wait()
-            try:
-                # 不能用 del old：del 是绑定操作，会把 old 变成 _drop 的局部变量
-                # （UnboundLocalError），闭包里的引用永远不释放。用容器 clear
-                # 交还最后一份引用，析构必然落在本 daemon 线程。
-                box.clear()
-            except Exception:  # noqa: BLE001  退役失败不得影响链路
-                pass
-        threading.Thread(target=_drop, name="sil-admin-retire", daemon=True).start()
-        return gate
 
     def _subscribe_topic(self, topic: str) -> bool:
         """实名订阅单个 Topic（rebalance 回调必须一直挂着，否则分区静默空转）。"""
@@ -873,8 +754,7 @@ class SilBridgeAgent:
             if visible is None:
                 self._discovery_last_error = "元数据查询失败"
                 return self._sensor_topic
-            self._discovery_last_error = (
-                "元数据回退（消费者既有连接）" if self._admin_degraded else "")
+            self._discovery_last_error = ""
             candidates = sensor_topic_candidates(visible)
             self._visible_sensor_topics = candidates
             latest = latest_sensor_topic(candidates)

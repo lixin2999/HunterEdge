@@ -37,7 +37,7 @@ sil_bridge_agent:
     sensor_topic_regex: "^carla\\..+\\.edge_sensor$"   # librdkafka：以 ^ 开头即正则订阅
     consumer_group: "hunter-sil-bridge"
 
-    # ── Topic 发现与静默自检（V0.2.6 / V0.2.7 / V0.2.8 / V0.2.9 / V0.2.10）──
+    # ── Topic 发现与静默自检（V0.2.6 / V0.2.7 / V0.2.8 / V0.2.11）──
     # carla.* 是每轮仿真按 sim_id 新建的一次性主题，broker 上会长期堆积历史轮次，
     # 而宽正则 + earliest 会把历史会话整个回放（旧 boot 顶掉当轮会话、旧 map_id
     # 覆盖航点文件、历史积压堵住当轮数据）。V0.2.7 起桥接启动时**先收敛再订阅**：
@@ -47,20 +47,15 @@ sil_bridge_agent:
     # 消费者）这两种**完全静默**的失败点名。周期/超时值只影响巡检节奏，不提供关闭开关。
     topic_discovery_interval_s: 5.0
     topic_discovery_timeout_s: 5.0
-    # V0.2.9：AdminClient 自愈——连续这么多次元数据失败后退役旧句柄、重建 admin
-    # 连接（挂死的 librdkafka 句柄不会自己恢复，复用会让可见轮次冻结、换轮次能力
-    # 丢失）；admin 自身 socket/metadata 超时收紧到 3s 内置于代码。<=0 关闭重建。
-    admin_rebuild_after_failures: 3
-    # V0.2.10：元数据回退——admin 查询失败且**无会话**时改借传感器消费者的既有
-    # 连接查元数据（group 心跳保活的那条；现场证明新建 admin 连接挂起时既有连接
-    # 仍收发正常，V0.2.9 重建救不到这一层）。<=0 关闭回退；会话期不借（阻塞 poll
-    # 会触发断流误判），那条路径保留 V0.2.9 重建自愈。
-    metadata_fallback_timeout_s: 2.0
-    # 回退降级态下每这么多个巡检轮次重试一次 AdminClient（成功即切回并解除降级）。
-    admin_degraded_retry_rounds: 12
+    # V0.2.11：元数据探针改**子进程隔离**（meta_probe.py）：每轮巡检 spawn 短命子进程
+    # 查一次 list_topics，超时父进程直接 kill——零线程、零句柄、零泄漏。现场 py-spy
+    # 证明进程内 list_topics 一旦挂起永不返回（自身 timeout 不生效），V0.2.8 线程探针 /
+    # V0.2.9 重建句柄 / V0.2.10 借消费者三套同进程机制全部退役；原配置键
+    # admin_rebuild_after_failures / metadata_fallback_timeout_s / admin_degraded_retry_rounds
+    # 已移除（旧文件残留键被忽略）。探针自身 socket/metadata 超时收紧到 3s 内置于代码。
     # 发现线程心跳：定期打一行「巡检 #N / 上次巡检 ago / 可见 N 轮 / 订阅 / 分区 / 会话」，
     # 用于区分「真的没变化」与「巡检线程已死」。V0.2.8 起由看门狗线程（10Hz）输出，
-    # 与巡检线程解耦——巡检卡在 list_topics 时本行仍按期出现，ago 一直变大。
+    # 与巡检线程解耦——巡检卡在子进程探针时本行仍按期出现，ago 一直变大。
     discovery_heartbeat_s: 60.0
     silence_warn_interval_s: 30.0
     # 首轮会话「秒结束」判据（V0.2.8）：绑定到的轮次在这么短时间内就 stop/断流，
