@@ -5525,3 +5525,64 @@ source install/setup.bash && ros2 launch hunter_bringup hunter_sil.launch.py
 - `README.md`：版本头；§15.9 快速验证新增「V0.2.8 心跳由看门狗输出 / 巡检硬截止 / stop 唤醒 / 旧轮警示」告警块。
 - `User_Manual.md`：版本头；§11.4 新增第 0f 行（`SIL 旧轮警示` 与 `SIL 轮次待换` 的处置）；§11.5 判读三行升级（巡检 #N 与 `上次` 两栏怎么读 / 无会话统计行 / 硬截止警告）。
 - `Deployment_Guide.md`：版本头与变化块；§9.4 起栈步骤补「巡检 #N 与 ago 判读」；§9.7 故障表新增两行（`巡检 #N` 不增长=巡检卡死 / `SIL 旧轮警示`=启动了历史轮次）。
+
+## V0.2.9（Date：2026-12-03）
+
+**主题：AdminClient 自愈——挂死的句柄不得把换轮次能力一起带走（超时收紧 + 连续失败重建 + daemon 退役）**
+
+### 一、现象与定性
+
+- **现象（2026-12-03 14:33–14:35 现场，V0.2.8 部署后）**：仿真端一直「SIL 等待车端」，报 `会话已建立 30.0s 内未收到车端任何 /cmd_vel（首帧控制超时，EDGE_LINK_FIRST_CONTROL_TIMEOUT_S）`。车端日志：14:33:59 收敛到 `sim-20261203061100-25f68de7`（可见 11 轮，实为已停写旧轮）；仿真端新会话主题 14:34:28~39 才创建；此后每轮 `list_topics` 都超时（`SIL 元数据查询失败（… 未返回）`），心跳里**可见轮次永久冻结在 11**、订阅永远停在旧轮；14:34:02 `SIL 分区已分配：-`（空分配）。控制帧发往旧 `edge_control` ⇒ 仿真端 `control_received=0`。
+- **定性 1（本版根因，V0.2.8 遗留缺陷）**：`self.admin_client` 只在 `init_kafka()` 构建一次、**永不重建**。V0.2.8 的硬截止只保证巡检线程不死，不保证挂死的客户端恢复——librdkafka 默认 `socket.timeout.ms=60s`，mTLS 下连接/元数据挂起时 broker 线程被拖满 60s，`list_topics(timeout)` 截不断它；同一个挂死句柄后续每轮都超时，**换轮次能力永久丢失**（现场指纹：心跳正常、`巡检 #N` 在涨，但每轮「元数据查询失败」+ 可见轮次不变）。
+- **定性 2（启动顺序，触发条件）**：桥接早于仿真建主题启动，收敛到的「最新轮」是旧轮；当轮主题出现后本应由巡检收敛跟上，被定性 1 卡死。
+- **定性 3（运维项，同场并存）**：同 group `hunter-sil-bridge-HUNTER-001` 下 systemd `sil-bridge.service` 与手工 launch 双消费者并存，后者空分配永久空转——**二选一**，代码不覆盖此项。
+- **后果链**：订阅冻结在旧轮 → 新轮 boot 帧收不到 → 无当轮会话 → 无 `/cmd_vel` 回传 → 仿真端首帧控制超时。**与被测算法无关**。
+
+### 二、变更
+
+| # | 位置 | 变更 | 解决什么 |
+|---|---|---|---|
+| 1 | `_build_admin_client()` | admin 自身超时收紧：`socket.timeout.ms=3000`、`metadata.request.timeout.ms=3000`、`reconnect.backoff.ms=500`/`max=2000`；配置快照存 `_admin_base_conf` | librdkafka 默认 60s socket 超时把挂起的 broker 线程拖满，硬截止截不断、句柄救不活 |
+| 2 | 新增 `_note_metadata_failure()`；`_metadata_topics()` 失败计数、成功清零 | 元数据**连续**失败达 `admin_rebuild_after_failures`（默认 3）触发重建；偶发失败不累积 | 挂死句柄复用导致可见轮次冻结 |
+| 3 | 新增 `_rebuild_admin_client()` | 按配置快照重建 `AdminClient`，旧句柄交 daemon 线程退役；重建失败/缺依赖只 WARN，发现退化为消费消费者查询 | 挂死句柄永不恢复、换轮次能力丢失 |
+| 4 | 新增 `_retire_admin_client()` | daemon 线程 + `Event` 握手退役旧句柄：调用方先 `del` 自己的引用再放行，最后一次释放（触发 `rd_kafka_destroy`）必然落在 daemon 线程 | `rd_kafka_destroy` 可能等挂死的 broker 线程，不得阻塞巡检/主线程；「谁后 del 谁析构」是竞态 |
+| 5 | `config/sil_bridge_params.yaml` | 新增 `admin_rebuild_after_failures: 3`（<=0 关闭重建） | 现场可调，不改代码 |
+
+不变项：订阅顺序仍是「先收敛后订阅」（V0.2.7）、`list_topics` 硬截止与看门狗心跳（V0.2.8）、换轮次向旧 `edge_control` 补一帧零速、`auto.offset.reset=earliest`、`topic.metadata.refresh.interval.ms=5000`、控制回传 `acks=1`、上下行 topic 契约；**不新增任何 ROS 话题/服务/消息**。重建只影响发现通道，传感器消费与控制回传不受影响。
+
+### 三、约束（**上线前务必读**）
+
+- **重建是发现通道的自愈，不是消费通道的**：`SIL AdminClient 已重建` 之后看心跳 `可见 N 轮` 是否恢复增长；消费消费者自身的连接问题仍按 `SIL Kafka 客户端错误` 原文判 ACL/认证/集群。
+- **旧句柄退役必须 daemon 线程 + Event 握手**：`rd_kafka_destroy` 可能阻塞；实现里**不能**用 `del old`（嵌套函数内 `del` 是绑定操作，会把闭包变量变成局部 → `UnboundLocalError`，引用永不释放），用容器 `box.clear()` 交还最后一份引用。**不要**替换实现。
+- **同 group 双消费者仍是纪律项**：`SIL 分区已分配：-`（空分配）⇒ systemd 常驻与手工 launch 二选一（`pgrep -af sil_bridge` 应只有一份），本版不覆盖。
+- **启动顺序仍是纪律项**：先起仿真端、确认当轮主题已创建，再起车端栈；本版让「车端先起」也能在 admin 恢复后自动收敛，但不替代顺序纪律。
+- **安全红线不变**：实车模式严禁启用 SIL launch / `sil-bridge.service`；联调结束 `stop`+`disable`，并确认 `pgrep -af sil_bridge_node` 为空。
+
+### 四、验证与部署
+
+本机单测（无需 ROS/Kafka）：`cd src/hunter_agents/sil_bridge_agent && python -m pytest test -q` → **156 passed**（V0.2.9 新增 6 例：admin 超时收紧且剔除消费者专属键、连续失败达阈值重建、重建后恢复轮次收敛、成功清零失败计数、`admin_rebuild_after_failures<=0` 关闭重建、退役析构必然落在 daemon 线程）。
+
+```bash
+# 纯 Python 改动；symlink 安装下重编即生效
+colcon build --symlink-install --packages-select sil_bridge_agent
+source install/setup.bash && ros2 launch hunter_bringup hunter_sil.launch.py
+```
+
+### 五、验收口径
+
+| # | 车端日志 | 含义 / 缺了怎么办 |
+|---|---|---|
+| 1 | `SIL AdminClient 已重建（元数据连续失败达阈值）：旧句柄 daemon 退役，下一轮巡检用新连接` | 自愈已触发；偶发一两条 `SIL 元数据查询失败` 后不再出现即恢复 |
+| 2 | 重建后心跳 `可见 N 轮` 恢复增长、`SIL 订阅收敛` 换到当轮 | 换轮次能力恢复；仍冻结 ⇒ broker 元数据持续不可达/ACL 不足（按 `SIL Kafka 客户端错误` 原文判） |
+| 3 | `SIL 分区已分配：carla.{sim_id}.edge_sensor[0]`（非 `-`） | 空分配 ⇒ 同 group 双消费者，二选一 |
+| 4 | 仅 1 条 `SIL 会话开始` + 仿真端 `control_received` 5~10 s 内 >0 | 闭环恢复；首帧 topic 的 sim_id 必须等于当轮 |
+
+仍未闭环时按序查：第 1 行反复出现且第 2 行不恢复 ⇒ 抓 `py-spy dump --pid $(pgrep -f sil_bridge_node)` 并核对 broker 元数据权限；第 3 行为 `-` ⇒ 双消费者；订阅停在旧轮 + `SIL 旧轮警示` ⇒ 启动顺序（先仿真后车端，或重启车端栈）。
+
+### 六、文档同步
+
+三册升 **V2.39**（基线 V0.2.9）：
+
+- `README.md`：版本头；§15.9 快速验证新增「V0.2.9 AdminClient 自愈（超时收紧 + 连续失败重建 + daemon 退役）」告警块；单测数 150→156。
+- `User_Manual.md`：版本头；§11.4 新增第 0g 行（心跳正常但每轮元数据失败 + 可见轮次冻结 = admin 挂死，V0.2.9 自动重建）；§11.5 判读表新增 `SIL AdminClient 已重建` 行。
+- `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（巡检在涨但元数据每轮失败 + 可见轮次冻结 = AdminClient 挂死不重建）。

@@ -1497,6 +1497,111 @@ def test_boot_waypoints_copy_failure_does_not_break_link() -> None:
 
 
 # ---------------------------------------------------------------------------
+# AdminClient 自愈（V0.2.9）
+# ---------------------------------------------------------------------------
+# 2026-12-03 现场（第二轮）：硬截止保住了巡检线程，但挂死的 admin 句柄从未被重建——
+# 每轮 list_topics 超时、可见 11 轮一直不变，桥接永久绑死旧轮，仿真端
+# control_received=0。下面几条锁住：连续失败必须重建、重建后收敛必须恢复、
+# 旧句柄析构不得在巡检/主线程跑。
+def test_admin_conf_tightens_socket_and_metadata_timeout() -> None:
+    """admin 必须收紧自身超时：默认 60s socket 超时会在 mTLS 挂起时拖死 broker 线程。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    conf = agent._admin_base_conf or {}
+    assert conf.get("socket.timeout.ms") == "3000"
+    assert conf.get("metadata.request.timeout.ms") == "3000"
+    assert "group.id" not in conf          # 消费者专属键仍须剔除
+
+
+def test_admin_rebuilt_after_consecutive_metadata_failures(caplog) -> None:
+    """挂死 admin 连续失败达阈值（3）必须重建；未达阈值不得动旧句柄。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("list_topics 挂起")
+    agent.admin_client = hung
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        assert agent._metadata_topics() is None
+        assert agent._metadata_topics() is None
+        assert agent.admin_client is hung          # 2 次未达阈值，保留旧句柄
+        assert agent._metadata_topics() is None    # 第 3 次连续失败 → 重建
+    assert agent.admin_client is not hung
+    assert isinstance(agent.admin_client, FakeAdminClient)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL AdminClient 已重建" in text
+
+
+def test_rebuilt_admin_restores_round_convergence() -> None:
+    """重建后收敛必须恢复：新句柄看见新一轮 → 实名订阅换轮次（不重启进程）。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("挂起")
+    agent.admin_client = hung
+    agent._sensor_topic = OLD_ROUND
+    for _ in range(3):
+        assert agent._metadata_topics() is None
+    assert agent.admin_client is not hung
+    agent.admin_client.topics = {OLD_ROUND: None, NEW_ROUND: None}
+    assert agent._discover_sensor_topic() == NEW_ROUND
+    assert agent.sensor_consumer.subscribed == [NEW_ROUND]
+
+
+def test_metadata_success_resets_failure_streak() -> None:
+    """偶发单次失败不得累积成重建（成功即清零）。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    flaky = FakeAdminClient()
+    flaky.topics = {TOPIC: None}
+    agent.admin_client = flaky
+    flaky.raise_on_list = TimeoutError("一次")
+    assert agent._metadata_topics() is None
+    flaky.raise_on_list = None
+    assert agent._metadata_topics() == [TOPIC]     # 成功清零
+    flaky.raise_on_list = TimeoutError("又一次")
+    assert agent._metadata_topics() is None
+    assert agent.admin_client is flaky             # 1+1 不连续，不触发重建
+
+
+def test_admin_rebuild_disabled_by_config() -> None:
+    """admin_rebuild_after_failures<=0 关闭重建（保留旧句柄，只报查询失败）。"""
+    agent = _agent(admin_rebuild_after_failures=0)
+    assert agent.init_kafka() is True
+    agent.running = False
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("挂起")
+    agent.admin_client = hung
+    for _ in range(5):
+        assert agent._metadata_topics() is None
+    assert agent.admin_client is hung
+
+
+def test_retired_admin_dropped_in_daemon_thread() -> None:
+    """旧句柄析构必须在 daemon 线程跑（rd_kafka_destroy 可能等挂死的 broker 线程）。"""
+    agent = _agent()
+    dropped = []
+
+    class _Old:
+        def __del__(self):
+            dropped.append((threading.current_thread().name,
+                            threading.current_thread().daemon))
+
+    old = _Old()
+    gate = agent._retire_admin_client(old)
+    del old                      # 调用方先交还引用
+    gate.set()                   # 放行退役线程做最后一次 del（析构必在 daemon）
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not dropped:
+        time.sleep(0.02)
+    assert dropped, "旧句柄应已被退役线程析构"
+    assert dropped[0] == ("sil-admin-retire", True)
+
+
+# ---------------------------------------------------------------------------
 # 生命周期
 # ---------------------------------------------------------------------------
 def test_shutdown_flushes_zero_and_closes_idempotently() -> None:

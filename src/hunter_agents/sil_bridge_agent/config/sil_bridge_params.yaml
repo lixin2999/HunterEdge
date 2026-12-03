@@ -37,16 +37,20 @@ sil_bridge_agent:
     sensor_topic_regex: "^carla\\..+\\.edge_sensor$"   # librdkafka：以 ^ 开头即正则订阅
     consumer_group: "hunter-sil-bridge"
 
-    # ── Topic 发现与静默自检（V0.2.6 / V0.2.7 / V0.2.8）──
+    # ── Topic 发现与静默自检（V0.2.6 / V0.2.7 / V0.2.8 / V0.2.9）──
     # carla.* 是每轮仿真按 sim_id 新建的一次性主题，broker 上会长期堆积历史轮次，
     # 而宽正则 + earliest 会把历史会话整个回放（旧 boot 顶掉当轮会话、旧 map_id
     # 覆盖航点文件、历史积压堵住当轮数据）。V0.2.7 起桥接启动时**先收敛再订阅**：
     # 看得见就直接实名订阅最新一轮（sim_id 内嵌 14 位时间戳，字典序即时间序），
     # 一个都看不见才退回正则；之后每 interval 秒巡检（换轮次自动跟上并终止旧会话）。
     # 同一条线程还把「看不见 Topic」（ACL/集群）与「拿不到分区」（同 group 第二个
-    # 消费者）这两种**完全静默**的失败点名。四个值只影响周期与超时，不提供关闭开关。
+    # 消费者）这两种**完全静默**的失败点名。周期/超时值只影响巡检节奏，不提供关闭开关。
     topic_discovery_interval_s: 5.0
     topic_discovery_timeout_s: 5.0
+    # V0.2.9：AdminClient 自愈——连续这么多次元数据失败后退役旧句柄、重建 admin
+    # 连接（挂死的 librdkafka 句柄不会自己恢复，复用会让可见轮次冻结、换轮次能力
+    # 丢失）；admin 自身 socket/metadata 超时收紧到 3s 内置于代码。<=0 关闭重建。
+    admin_rebuild_after_failures: 3
     # 发现线程心跳：定期打一行「巡检 #N / 上次巡检 ago / 可见 N 轮 / 订阅 / 分区 / 会话」，
     # 用于区分「真的没变化」与「巡检线程已死」。V0.2.8 起由看门狗线程（10Hz）输出，
     # 与巡检线程解耦——巡检卡在 list_topics 时本行仍按期出现，ago 一直变大。
