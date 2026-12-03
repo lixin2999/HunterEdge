@@ -232,6 +232,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_health_report": False,    # data_agent 独占 health 1Hz，避免双发布者
     "health_interval_s": 1.0,
     "stats_log_interval_s": 10.0,
+    # 首轮会话「秒结束」判据（V0.2.8）：绑定到的轮次在这么短时间内就 stop/断流，
+    # 几乎必然是「启动瞬间可见的最新轮次其实已是停写的旧轮」。
+    "startup_round_alive_s": 3.0,
 }
 
 
@@ -284,6 +287,22 @@ class SilBridgeAgent:
         self._first_frame_logged = False
         # 已打过「会话开始」的 sim_id：仿真端会重发 boot，不能每帧都打一条 INFO
         self._boot_logged_sim = ""
+
+        # ── 巡检可观测性（V0.2.8）──
+        # V0.2.7 的心跳由巡检线程自己在循环体末尾打，于是它**只能证明「输出过」**：
+        # 一旦卡在循环体内部（list_topics 挂起），心跳与自检同时消失，现场看到的
+        # 又是「整场静默」。本版把心跳搬到 10Hz 看门狗线程，并附上巡检轮次与
+        # 「上次巡检 ago」——ago 持续增长即为巡检卡死的硬证据。
+        self._discovery_round = 0          # 已完成的巡检轮次
+        self._discovery_last_ts = 0.0      # 上一次巡检完成时刻
+        self._discovery_last_error = ""    # 最近一次巡检的失败原因（心跳里带出）
+        self._last_beat_ts = 0.0
+        # 会话 stop / 断流后 set：立刻唤醒巡检线程重选轮次，不必干等满一个 interval
+        self._rediscover_evt = threading.Event()
+        self._await_new_round = False      # 当前轮已结束、正在等新一轮（只提示一次）
+        self._sessions_seen = 0            # 本进程见过的会话数（只对首轮做旧轮警示）
+        self._session_boot_ts = 0.0
+        self._short_round_warned = False
 
     # ------------------------------------------------------------------
     # ROS2
@@ -561,18 +580,51 @@ class SilBridgeAgent:
         logger.debug("SIL 分区已收回：%d 个（同 group 可能有第二个消费者）",
                      len(list(partitions or ())))
 
+    def _list_topics_with_deadline(self, client: Any, timeout: float) -> Any:
+        """给 ``list_topics`` 套**硬截止**（V0.2.8）。
+
+        2026-12-03 现场：巡检线程在第一次巡检之后再也没有任何输出（心跳、静默自检、
+        收敛日志全无），而进程还活着——即卡在 ``list_topics`` 里。巡检线程一旦被一次
+        元数据查询带走，新一轮仿真出现时就没有人去收敛，整场只剩「无会话 + 静默」。
+
+        为何不用 ``ThreadPoolExecutor``：它的工作线程**非 daemon** 且解释器退出时会被
+        join —— 一次卡死的查询会让 Ctrl+C 收尾（补零速）永远等不到，最终被 SIGKILL，
+        正是 systemd ``TimeoutStopSec`` 里最坏的形态。这里用 daemon 线程 + Event：
+        卡住的线程随进程消失，收尾逻辑不受牵连。
+        """
+        box: Dict[str, Any] = {}
+        done = threading.Event()
+
+        def _work() -> None:
+            try:
+                box["md"] = client.list_topics(timeout=timeout)
+            except Exception as exc:  # noqa: BLE001  交调用方归类
+                box["err"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=_work, name="sil-meta", daemon=True).start()
+        if not done.wait(timeout + 1.0):
+            raise TimeoutError("list_topics 超过 %.1fs 未返回" % (timeout + 1.0))
+        if "err" in box:
+            raise box["err"]
+        return box.get("md")
+
     def _metadata_topics(self) -> Optional[List[str]]:
         """broker 可见主题名（AdminClient 优先，缺依赖时才退回消费消费者）。
 
         返回 ``None`` 表示**查询失败**（保持现状，不清空可见列表），与「查询成功但
         一个都没有」（返回 ``[]``）必须区分：后者才是 ACL / 另一个集群的证据。
+
+        V0.2.8：查询走 :meth:`_list_topics_with_deadline`，卡死只丢一轮巡检，不再
+        把巡检线程（以及心跳/自检/换轮次能力）一起带走。
         """
         client = self.admin_client or self.sensor_consumer
         if client is None:
             return None
         timeout = float(self.config.get("topic_discovery_timeout_s", 5.0))
         try:
-            metadata = client.list_topics(timeout=timeout)
+            metadata = self._list_topics_with_deadline(client, timeout)
         except Exception as exc:  # noqa: BLE001  元数据查不到不等于消费失败
             logger.warning("SIL 元数据查询失败（%s），保持当前订阅", exc)
             return None
@@ -617,6 +669,53 @@ class SilBridgeAgent:
             "SIL 会话切换：结束旧轮次 sim_id=%s（%s → %s，已向旧 edge_control 补一帧零速）",
             old_sim or "-", previous or "正则", latest)
 
+    def _request_rediscover(self, reason: str) -> None:
+        """会话结束 / 断流后**立刻**叫醒巡检线程重选轮次（V0.2.8）。
+
+        以前只能干等满一个 ``topic_discovery_interval_s``，且现场完全看不出"它已经在
+        等新一轮了"——日志里只有一句「会话结束」，之后就是一段谁也不属于的静默。
+        """
+        self._await_new_round = True
+        logger.debug("SIL 触发重选轮次：%s", reason)
+        self._rediscover_evt.set()
+
+    def _warn_short_lived_round(self, now: float, why: str) -> None:
+        """首轮会话「秒结束」时点名启动顺序（V0.2.8）。
+
+        2026-12-03 现场：桥接 14:10:42 收敛到 05:50:39 那一轮（可见 10 轮里的"最新"），
+        而当轮主题 14:11:00 才创建——会话 2.9 s 就收到 stop。当时日志只写了「会话
+        结束」，看不出这是「启动瞬间的最新轮次其实已停写」这个启动顺序问题。
+        """
+        if self._short_round_warned or self._sessions_seen > 1:
+            return
+        threshold = float(self.config.get("startup_round_alive_s", 3.0))
+        alive_s = now - self._session_boot_ts if self._session_boot_ts else 0.0
+        if threshold <= 0.0 or alive_s >= threshold:
+            return
+        self._short_round_warned = True
+        logger.warning(
+            "SIL 旧轮警示：本轮会话仅存活 %.1fs 即结束（sim_id=%s，%s）——启动瞬间 "
+            "broker 上最新的 carla.*.edge_sensor 很可能已是**停写的旧轮**（仿真端还没建"
+            "当轮主题）。正确顺序：先起仿真、确认当轮主题已创建，再起车端栈；否则只能 "
+            "等巡检每 %.0fs 收敛一次（本版已把它做成不依赖会话状态）。",
+            alive_s, self.session.sim_id or "-", why,
+            float(self.config.get("topic_discovery_interval_s", 5.0)))
+
+    def _note_round_wait(self, latest: str) -> None:
+        """当前轮次已结束且没有更新轮次时，明确说一句"在等什么"（只提示一次）。"""
+        if not self._await_new_round:
+            return
+        self._await_new_round = False
+        stats = self.session.stats()
+        if stats["active"]:
+            return
+        logger.info(
+            "SIL 轮次待换：当前轮 %s 已结束（sim_id=%s），可见 %d 轮、最新=%s；"
+            "等仿真端建立新一轮后自动收敛（巡检每 %.0fs 一次）",
+            self._sensor_topic or "正则", stats["sim_id"] or "-",
+            len(self._visible_sensor_topics), latest or "无",
+            float(self.config.get("topic_discovery_interval_s", 5.0)))
+
     def _discover_sensor_topic(self) -> str:
         """收敛到 broker 上「最新一轮」的 ``carla.{sim_id}.edge_sensor``。
 
@@ -631,32 +730,80 @@ class SilBridgeAgent:
         """
         if self.sensor_consumer is None:
             return ""
-        visible = self._metadata_topics()
-        if visible is None:
-            return self._sensor_topic
-        candidates = sensor_topic_candidates(visible)
-        self._visible_sensor_topics = candidates
-        latest = latest_sensor_topic(candidates)
-        if not latest or latest == self._sensor_topic:
+        try:
+            visible = self._metadata_topics()
+            if visible is None:
+                self._discovery_last_error = "元数据查询失败"
+                return self._sensor_topic
+            self._discovery_last_error = ""
+            candidates = sensor_topic_candidates(visible)
+            self._visible_sensor_topics = candidates
+            latest = latest_sensor_topic(candidates)
+            if not latest or latest == self._sensor_topic:
+                self._note_round_wait(latest)
+                return latest
+            previous = self._sensor_topic
+            if not self._subscribe_topic(latest):
+                return previous
+            logger.info(
+                "SIL 订阅收敛：%s（可见 %d 轮：%s）；只订最新一轮，历史轮次不再回放",
+                latest, len(candidates),
+                ", ".join(sim_id_from_topic(t) or t for t in candidates))
+            self._retire_stale_session(previous, latest)
             return latest
-        previous = self._sensor_topic
-        if not self._subscribe_topic(latest):
-            return previous
-        logger.info(
-            "SIL 订阅收敛：%s（可见 %d 轮：%s）；只订最新一轮，历史轮次不再回放",
-            latest, len(candidates),
-            ", ".join(sim_id_from_topic(t) or t for t in candidates))
-        self._retire_stale_session(previous, latest)
-        return latest
+        finally:
+            # 无论成败都记一次"完成了一轮巡检"：心跳里的 ago 才是卡死判据。
+            self._discovery_round += 1
+            self._discovery_last_ts = time.time()
+
+    def _tick_heartbeat(self, now: float) -> bool:
+        """心跳节拍（V0.2.8）：由 10Hz 看门狗调用，与巡检线程**彻底解耦**。"""
+        interval = float(self.config.get("discovery_heartbeat_s", 60.0))
+        if interval <= 0.0 or now - self._last_beat_ts < interval:
+            return False
+        self._last_beat_ts = now
+        self._log_discovery_heartbeat(now)
+        return True
 
     def _log_discovery_heartbeat(self, now: float) -> None:
-        """发现线程心跳：一眼判断「线程活着」「收到哪一轮」「会话绑在哪」。"""
+        """发现心跳：一眼判「巡检还活着吗」「ago 长得对不对」「盯的哪一轮」。
+
+        V0.2.8 起由看门狗线程输出，并带上巡检轮次与「上次巡检 ago」：
+        巡检卡在 ``list_topics`` 时，本行仍按期出现、但 ``ago`` 一直变大——
+        这就是「线程已死」与「真的没变化」的唯一可靠区分。
+        """
         stats = self.session.stats(now)
+        ago = (now - self._discovery_last_ts) if self._discovery_last_ts else 0.0
         logger.info(
-            "SIL 发现心跳：可见 %d 轮，订阅=%s，分区=%d，会话=%s，传感器 age=%sms",
+            "SIL 发现心跳：巡检 #%d（上次 %.1fs 前%s），可见 %d 轮，订阅=%s，"
+            "分区=%d，会话=%s，传感器 age=%sms",
+            self._discovery_round, ago,
+            "" if not self._discovery_last_error
+            else "，异常=%s" % self._discovery_last_error,
             len(self._visible_sensor_topics), self._sensor_topic or "正则",
             self._assigned_partitions, stats["sim_id"] or "-",
             stats["sensor_age_ms"])
+
+    def _log_link_stats(self, now: float) -> None:
+        """10s 链路统计。**无会话时也必须打一行**（V0.2.8）。
+
+        V0.2.7 现场：桥接绑到旧轮后会话结束，统计行因 ``active=False`` 而整场不产出，
+        日志看起来像"桥接死了"，其实只是没会话——与真正的静默卡死完全同形。
+        """
+        stats = self.session.stats(now)
+        ago = (now - self._discovery_last_ts) if self._discovery_last_ts else 0.0
+        if not stats["active"]:
+            logger.info(
+                "SIL 链路：无会话（订阅=%s，可见 %d 轮，巡检 #%d，上次巡检 %.1fs 前）"
+                "——等待仿真 session boot 帧；巡检计数不再增长即为发现线程卡死",
+                self._sensor_topic or "正则", len(self._visible_sensor_topics),
+                self._discovery_round, ago)
+            return
+        logger.info(
+            "SIL 链路：sim_id=%s scene=%s fresh=%s 传感器=%s 控制=%d 限频丢弃=%s 巡检#%d",
+            stats["sim_id"], stats["scene_id"], stats["sensor_fresh"],
+            stats["sensor_frames"], stats["control_frames"], self.limiter.dropped,
+            self._discovery_round)
 
     def _diagnose_silence(self, now: float) -> None:
         """启动后长时间无会话的「三口径」自检（V0.2.6）。
@@ -699,27 +846,28 @@ class SilBridgeAgent:
             uptime, self._sensor_topic)
 
     def discovery_loop(self) -> None:
-        """Topic 发现线程：首轮立即执行，之后每 ``topic_discovery_interval_s`` 巡检。
+        """Topic 发现线程：启动收敛由 ``init_kafka()`` 同步做过，本线程**先等一拍**再巡检。
 
         必须持续巡检而非只跑一次：新一轮仿真换了 sim_id，同进程也要能认出来
         （否则会话一直绑定在已停写的旧 Topic 上，看起来像「控制不复位」）。
-        每 ``discovery_heartbeat_s`` 打一条心跳——V0.2.6 的教训是：巡检线程一旦
-        不产出，现场无法区分「没变化」与「线程已死」。
+
+        V0.2.8：① 心跳/自检/收敛**不再共用一个"可能卡住的线程"**——心跳搬到看门狗；
+        ② stop 帧/断流会 set ``_rediscover_evt``，本循环立刻重选而不干等满一个周期；
+        ③ 首个动作是等待而非立即巡检：启动时的收敛结果已由 init_kafka 落地，
+        再抢一次元数据只会与启动期/用例相互覆盖。
         """
-        interval = float(self.config.get("topic_discovery_interval_s", 5.0))
-        heartbeat = float(self.config.get("discovery_heartbeat_s", 60.0))
-        last_beat = 0.0
+        interval = max(1.0, float(self.config.get("topic_discovery_interval_s", 5.0)))
         while self.running:
+            self._rediscover_evt.wait(timeout=interval)
+            self._rediscover_evt.clear()
+            if not self.running:
+                break
             try:
                 self._discover_sensor_topic()
-                now = time.time()
-                self._diagnose_silence(now)
-                if heartbeat > 0.0 and now - last_beat >= heartbeat:
-                    last_beat = now
-                    self._log_discovery_heartbeat(now)
+                self._diagnose_silence(time.time())
             except Exception as exc:  # noqa: BLE001  发现失败绝不影响消费
+                self._discovery_last_error = str(exc)
                 logger.warning("SIL Topic 发现异常（不影响消费循环）：%s", exc)
-            time.sleep(max(1.0, interval))
 
     def producer_loop(self) -> None:
         """生产者投递证实轮询（confluent_kafka 回调只在 poll/flush 时触发）。"""
@@ -734,7 +882,11 @@ class SilBridgeAgent:
             time.sleep(0.05)
 
     def watchdog_loop(self) -> None:
-        """低频看门狗 + 诊断日志 + 事件上报（与热路径判定分离，避免刷屏）。"""
+        """低频看门狗 + 诊断日志 + 事件上报（与热路径判定分离，避免刷屏）。
+
+        V0.2.8：本线程同时承担**发现心跳**——它是唯一被证明"一定活着"的低频线程
+        （10Hz 循环、不碰阻塞 IO），所以由它来给巡检线程计时，卡死才能被看见。
+        """
         cfg = self.config
         stats_interval = float(cfg.get("stats_log_interval_s", 10.0))
         health_interval = float(cfg.get("health_interval_s", 1.0))
@@ -754,17 +906,16 @@ class SilBridgeAgent:
                     "sensor_age_ms": stats["sensor_age_ms"],
                     "watchdog_ms": stats["watchdog_ms"],
                 })
+                # 断流 = 这一轮已停写：立刻让巡检重选，不等满 interval
+                self._warn_short_lived_round(now, "注入断流")
+                self._request_rediscover("sensor_stale")
             if now - last_stats >= stats_interval:
                 last_stats = now
-                stats = self.session.stats(now)
-                if stats["active"]:
-                    logger.info(
-                        "SIL 链路：sim_id=%s scene=%s fresh=%s 传感器=%s 控制=%d 限频丢弃=%s",
-                        stats["sim_id"], stats["scene_id"], stats["sensor_fresh"],
-                        stats["sensor_frames"], stats["control_frames"], self.limiter.dropped)
+                self._log_link_stats(now)
             if self.health_producer is not None and now - last_health >= health_interval:
                 last_health = now
                 self.report_health(now)
+            self._tick_heartbeat(now)
             time.sleep(0.1)
 
     # ------------------------------------------------------------------
@@ -828,6 +979,9 @@ class SilBridgeAgent:
                 # 被刷爆且看不出真正的轮次切换（V0.2.6 旧 Topic 回放 2 秒刷了 15 条）。
                 if sim_id != self._boot_logged_sim:
                     self._boot_logged_sim = sim_id
+                    self._sessions_seen += 1
+                    self._session_boot_ts = time.time()
+                    self._await_new_round = False   # 新一轮已到，不再等
                     logger.info("SIL 会话开始：sim_id=%s scene=%s map=%s watchdog=%dms",
                                 sim_id, stats["scene_id"], stats["map_id"],
                                 stats["watchdog_ms"])
@@ -837,6 +991,9 @@ class SilBridgeAgent:
                 self._boot_logged_sim = ""       # 同一实例重连时重新报「会话开始」
                 logger.info("SIL 会话结束：sim_id=%s（补一帧零速后停发）", self.session.sim_id)
                 self._flush_stop_zero()
+                # 轮次已终结：若它只活了星秒，几乎必然是启动顺序问题（V0.2.8）
+                self._warn_short_lived_round(time.time(), "stop 帧")
+                self._request_rediscover("session_stop")
             return
         if not self.session.accepts(topic):
             self.session.reject()

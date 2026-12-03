@@ -37,7 +37,7 @@ sil_bridge_agent:
     sensor_topic_regex: "^carla\\..+\\.edge_sensor$"   # librdkafka：以 ^ 开头即正则订阅
     consumer_group: "hunter-sil-bridge"
 
-    # ── Topic 发现与静默自检（V0.2.6 / V0.2.7）──
+    # ── Topic 发现与静默自检（V0.2.6 / V0.2.7 / V0.2.8）──
     # carla.* 是每轮仿真按 sim_id 新建的一次性主题，broker 上会长期堆积历史轮次，
     # 而宽正则 + earliest 会把历史会话整个回放（旧 boot 顶掉当轮会话、旧 map_id
     # 覆盖航点文件、历史积压堵住当轮数据）。V0.2.7 起桥接启动时**先收敛再订阅**：
@@ -47,10 +47,15 @@ sil_bridge_agent:
     # 消费者）这两种**完全静默**的失败点名。四个值只影响周期与超时，不提供关闭开关。
     topic_discovery_interval_s: 5.0
     topic_discovery_timeout_s: 5.0
-    # 发现线程心跳：定期打一行「可见 N 轮 / 订阅 / 分区 / 会话」，用于区分
-    # 「真的没变化」与「巡检线程已死」（后者在 V0.2.6 现场无法从日志判断）。
+    # 发现线程心跳：定期打一行「巡检 #N / 上次巡检 ago / 可见 N 轮 / 订阅 / 分区 / 会话」，
+    # 用于区分「真的没变化」与「巡检线程已死」。V0.2.8 起由看门狗线程（10Hz）输出，
+    # 与巡检线程解耦——巡检卡在 list_topics 时本行仍按期出现，ago 一直变大。
     discovery_heartbeat_s: 60.0
     silence_warn_interval_s: 30.0
+    # 首轮会话「秒结束」判据（V0.2.8）：绑定到的轮次在这么短时间内就 stop/断流，
+    # 几乎必然是「启动瞬间可见的最新轮次其实已是停写的旧轮」（仿真端还没建当轮主题），
+    # 直接 WARN 指向启动顺序，不再只剩一句无信息量的「会话结束」。
+    startup_round_alive_s: 3.0
 
     # ── ROS 话题映射（默认值 = sensor_params.yaml，禁止随意改名）──
     lidar_topic: "/lidar_points"

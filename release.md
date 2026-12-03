@@ -5458,3 +5458,70 @@ ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger
 - `User_Manual.md`：版本头；§11.4 排查清单补「启动顺序（先仿真后车端）」与「航点文件属主」两条；§11.5 链路判读补 `SIL 订阅收敛` / `SIL 会话切换` / `SIL 发现心跳` 三行对照。
 - `Deployment_Guide.md`：版本头与变化块；§9.4 起栈步骤注明**先仿真后车端**；§9.7 故障表新增三行（控制发往旧 `edge_control`=回放了历史轮次 / `SIL 发现心跳` 缺失=发现线程已死 / 航点 `Permission denied`=属主问题）。
 
+---
+
+## V0.2.8（Date：2026-12-03）
+
+**主题：巡检线程不得再「静默卡死」——元数据查询硬截止 + 心跳移交看门狗 + stop/断流立刻重选 + 首轮短命点名启动顺序 + 无会话也打统计行**
+
+### 一、现象与定性
+
+- **现象（2026-12-03 14:10:41–14:12:14 现场，V0.2.7 刚部署后的第一场）**：五行锚点**全部到位**——`SIL 订阅收敛`（可见 10 轮）、`SIL Kafka 就绪：…（实名）`、`SIL 分区已分配`、`SIL 首帧到达 offset=0`、仅 1 条 `SIL 会话开始`、Town04 航点装载成功（属主已修）。但会话在 2.9 s 后就结束，此后直到 14:12:14 桥接**一行日志都没有**：60 s 心跳（14:11:46 应到）没有、30 s 自检（14:11:11 应到）没有、巡检异常日志也没有；而进程还活着（launch 无 `process has died`）。仿真端因此 30 s 判 `edge_control_unavailable`，评估 failed。
+- **定性 1（启动顺序，触发条件）**：桥接 14:10:42 收敛到的 `carla.sim-20261203055039-56ac2b60.edge_sensor` 是当时**可见 10 轮里字典序最大**的一个，但它其实是 05:50 就停写的旧轮；当轮主题 14:11:00 才创建（仿真端比车端晚 19 s 起）。指纹很硬：首帧 `offset=0`（回放历史）、4 s 内 `注入断流 age=541ms`、2.9 s 后收到 `stop`。
+- **定性 2（本版根因，V0.2.7 自身缺陷）**：V0.2.7 的心跳写在 `discovery_loop()` 的**循环体末尾**——它能证明「输出过」，**不能**证明「活着」。线程一旦卡在第二次 `list_topics` 里，心跳、静默自检、换轮次三件事**同时**消失，现场只剩「无会话 + 静默」，与 V0.2.6 的线程秒退在日志上完全同形（`_discover_sensor_topic` 的 `except` 分支也没打，说明不是抛异常退出，而是挂起）。
+- **定性 3（统计行缺省加剧误导）**：10 s 统计行只在 `stats["active"]` 时打印，会话一结束就再也不产出——「没会话」因此被看成「桥接死了」。
+- **后果链**：桥接不再消费 → `/lidar_points`、`/camera/...`、`/imu/data`、`/chassis/state`、`/localization/odom` 全冻 → `decision_making` 恒 `ESTOP`（46.088 那次 `AUTO` 只闪了 0.1 s）→ `auto_mission` 全程「暂停巡航：behavior.mode=ESTOP（需 AUTO）」→ 无 `/cmd_vel` → 仿真端首次控制超时。**与被测算法无关**。
+
+### 二、变更
+
+| # | 位置 | 变更 | 解决什么 |
+|---|---|---|---|
+| 1 | 新增 `_list_topics_with_deadline()`；`_metadata_topics()` 改走它 | 元数据查询套**硬截止**：daemon 线程 + `Event.wait(timeout + 1s)`，超时抛 `TimeoutError`，由 `_metadata_topics` 归类为「查询失败、保持当前订阅」 | 一次挂死的 `list_topics` 把巡检线程（连带换轮次能力）一起带走 |
+| 2 | 新增 `_tick_heartbeat()`，由 `watchdog_loop()` 每 0.1 s 节流调用 | 心跳移交 **10 Hz 看门狗**（不碰阻塞 IO），内容升级为 `巡检 #N（上次 X.Xs 前[，异常=…]），可见 N 轮，订阅=…，分区=…，会话=…，传感器 age=…ms` | 心跳与阻塞动作解耦；`上次` 持续变大 = 巡检已卡死 |
+| 3 | `discovery_loop()` | 首个动作改为**等一拍**（启动收敛已由 `init_kafka()` 同步做完）；`_discover_sensor_topic()` 用 `try/finally` 记 `_discovery_round` / `_discovery_last_ts`，失败也算「完成一轮」 | 启动期重复抢元数据；卡死时无法计时 |
+| 4 | 新增 `_request_rediscover()` + `_rediscover_evt` | `stop` 帧与断流时 `set` 事件：巡检线程**立刻**醒来重选，不再干等满 `interval` | 轮次结束后空转 5 s+，且看不出它在等什么 |
+| 5 | 新增 `_note_round_wait()` | 当前轮已结束且没有更新轮次时打一条 `SIL 轮次待换：当前轮 … 已结束（sim_id=…），可见 N 轮、最新=…；等仿真端建立新一轮后自动收敛（巡检每 5s 一次）` | 会话结束后的那段「谁也不属于的静默」 |
+| 6 | 新增 `_warn_short_lived_round()` + `startup_round_alive_s`（默认 3.0） | 首轮存活不足阈值就 `stop`/断流 → WARN `SIL 旧轮警示：… 正确顺序：先起仿真、确认当轮主题已创建，再起车端栈`；只对**首个**会话提示一次 | 把「启动了历史轮次」直接写进日志，不再靠人回忆文档 |
+| 7 | 新增 `_log_link_stats()` | 10 s 统计行拆两支：有会话沿用原格式并补 `巡检#N`；**无会话也打一行** `SIL 链路：无会话（订阅=…，可见 N 轮，巡检 #N，上次巡检 X.Xs 前）` | 「没会话」与「桥接死了」从此不同形 |
+| 8 | `config/sil_bridge_params.yaml` | 心跳注释升级（看门狗输出 / `ago` 判据）；新增 `startup_round_alive_s: 3.0` | 现场可调，不改代码 |
+
+不变项：**订阅顺序仍是「先收敛后订阅」**（V0.2.7）、独立 `AdminClient`、换轮次向旧 `edge_control` 补一帧零速、`auto.offset.reset=earliest`、`topic.metadata.refresh.interval.ms=5000`、控制回传 `acks=1`、上下行 topic 契约；**不新增任何 ROS 话题/服务/消息**，桥接仍不加工控制量。
+
+### 三、约束（**上线前务必读**）
+
+- **心跳行是巡检存活的唯一判据**：`SIL 发现心跳` 里的 `巡检 #N` 不再增长（或 `上次` 一直变大）就是巡检卡死，**不要**再解释成「没变化」。
+- **硬截止必须用 daemon 线程**：`ThreadPoolExecutor` 的工作线程非 daemon 且解释器退出时会被 join —— 一次卡死的查询会让 Ctrl+C 收尾（补零速）永远等不到，最终被 `SIGKILL`（systemd `TimeoutStopSec` 里最坏的形态）。**不要**替换实现。
+- **首轮 3 s 内结束 = 旧轮指纹**：看到 `SIL 旧轮警示` 就按日志里的顺序处置（先仿真后车端）；`startup_round_alive_s` 只影响这条提示，不影响收敛行为。
+- **启动顺序仍是纪律项**：桥接早于仿真建主题时，可见列表里「最新」只能是旧轮，正确性最终靠巡检在当轮主题出现后收敛。
+- **安全红线不变**：实车模式严禁启用 SIL launch / `sil-bridge.service`（双发布者抢话题可致实车误动作）；联调结束 `stop`+`disable`，并确认 `pgrep -af sil_bridge_node` 为空。
+
+### 四、验证与部署
+
+本机单测（无需 ROS/Kafka）：`cd src/hunter_agents/sil_bridge_agent && python -m pytest test -q` → **150 passed**（V0.2.8 新增 8 例：元数据硬截止释放巡检线程、探针线程为 daemon、心跳节拍与 `ago`、心跳带巡检异常、无会话统计行、`stop` 唤醒 + 待换提示、重选事件立即巡检、首轮短命警示且只提示一次）。`flake8` 仅余既有 `tools/gen_sil_waypoints.py:46 F401`（非本版引入，未改动）。
+
+```bash
+# 纯 Python 改动；symlink 安装下重编即生效
+colcon build --symlink-install --packages-select sil_bridge_agent auto_mission
+source install/setup.bash && ros2 launch hunter_bringup hunter_sil.launch.py
+```
+
+### 五、验收口径（按序看这六行，缺哪行查哪段）
+
+| # | 车端日志 | 含义 / 缺了怎么办 |
+|---|---|---|
+| 1 | `SIL Kafka 就绪：订阅 carla.{sim_id}.edge_sensor（实名）` | 启动即收敛到当轮；打 `（正则）` ⇒ 启动早于仿真建主题，盯第 2 行 |
+| 2 | `SIL 订阅收敛：carla.{sim_id}.edge_sensor（可见 N 轮：…）` | 历史轮次不再回放；**启动即实名时没有此行是正常的** |
+| 3 | `SIL 首帧到达：topic=… offset=0` | 首帧 topic 的 sim_id 必须等于当轮。若是旧轮，随后必见 `SIL 旧轮警示` |
+| 4 | 仅 **1** 条 `SIL 会话开始`，随后每 10 s 一条 `SIL 链路：sim_id=… 巡检#N` | 会话绑在当轮；`巡检#N` 每 10 s 至少 +2 |
+| 5 | 每 60 s 一条 `SIL 发现心跳：巡检 #N（上次 X.Xs 前），可见 N 轮，订阅=…` | 巡检活着。**`上次` 持续变大 ⇒ 巡检卡死在 `list_topics`** |
+| 6 | 无会话时每 10 s `SIL 链路：无会话（… 巡检 #N，上次巡检 X.Xs 前）` | 明确告知「在等 boot 帧」而不是假死；巡检计数不涨就是线程卡死 |
+
+仍未闭环时按序查：第 3 行 sim_id ≠ 当轮 + `SIL 旧轮警示` ⇒ 启动顺序（先仿真后车端，或重起一次桥接让巡检改认当轮）；第 5 行 `上次` 持续变大 ⇒ 元数据查询被挂死（已硬截止保护，若仍复现请抓 `py-spy dump --pid $(pgrep -f sil_bridge_node)`）；第 5 行正常但仿真端 `control_received=0` ⇒ 控制链路（`carla.{sim_id}.edge_control` 可写性与 ACL）；`control_received > 0` 但车不动 ⇒ 回退 `User_Manual.md` §11.4 门控链。
+
+### 六、文档同步
+
+三册升 **V2.38**（基线 V0.2.8）：
+
+- `README.md`：版本头；§15.9 快速验证新增「V0.2.8 心跳由看门狗输出 / 巡检硬截止 / stop 唤醒 / 旧轮警示」告警块。
+- `User_Manual.md`：版本头；§11.4 新增第 0f 行（`SIL 旧轮警示` 与 `SIL 轮次待换` 的处置）；§11.5 判读三行升级（巡检 #N 与 `上次` 两栏怎么读 / 无会话统计行 / 硬截止警告）。
+- `Deployment_Guide.md`：版本头与变化块；§9.4 起栈步骤补「巡检 #N 与 ago 判读」；§9.7 故障表新增两行（`巡检 #N` 不增长=巡检卡死 / `SIL 旧轮警示`=启动了历史轮次）。

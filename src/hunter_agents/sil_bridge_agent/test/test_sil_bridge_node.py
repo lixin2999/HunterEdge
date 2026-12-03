@@ -1157,6 +1157,148 @@ def test_admin_client_drops_consumer_only_keys() -> None:
     assert "__properties_path__" not in conf          # strip_meta 已生效
 
 
+# ---------------------------------------------------------------------------
+# 巡检可观测性与硬截止（V0.2.8）
+# ---------------------------------------------------------------------------
+# 2026-12-03 现场：桥接启动时收敛到"可见 10 轮里最新"的那一轮，而它其实已是停写的
+# 旧轮（当轮主题 19 s 后才创建）；会话 2.9 s 就收到 stop。之后巡检线程再无任何输出
+# ——心跳、静默自检、收敛日志全无，进程却还活着（卡在 list_topics）。整场因此只剩
+# "无会话 + 静默"，看起来像车端死了。下面几条锁住：巡检卡死不得再带走进度可观测性。
+class _HungAdmin(FakeAdminClient):
+    """元数据查询永不按预期返回（模拟 mTLS 下的 list_topics 挂起）。"""
+
+    def list_topics(self, timeout=None):
+        time.sleep(3.0)
+        return super().list_topics(timeout)
+
+
+def test_metadata_hard_deadline_frees_discovery_thread(caplog) -> None:
+    """一次挂死的元数据查询只丢一轮巡检，不得卡住巡检（否则换轮次能力一并丢失）。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    before = agent._discovery_round
+    agent.admin_client = _HungAdmin()
+    agent.config["topic_discovery_timeout_s"] = 0.1
+    agent._sensor_topic = TOPIC
+    agent._visible_sensor_topics = [TOPIC]
+    started = time.time()
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        assert agent._discover_sensor_topic() == TOPIC
+    assert time.time() - started < 2.0                # 硬截止生效（而非等满 3s）
+    assert agent._visible_sensor_topics == [TOPIC]     # 查询失败不清空可见证据
+    assert agent._discovery_round == before + 1       # 但仍算"完成一轮"（ago 判据）
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "保持当前订阅" in text and "未返回" in text
+    assert "SIL 元数据查询失败" in text
+
+
+def test_metadata_probe_thread_is_daemon() -> None:
+    """探针必须 daemon：卡死的查询不得阻塞 Ctrl+C 收尾（补零速会被 SIGKILL 吞掉）。"""
+    agent = _agent()
+    try:
+        agent._list_topics_with_deadline(_HungAdmin(), 0.05)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("硬截止未生效：TimeoutError 未被抛出")
+    probes = [t for t in threading.enumerate() if t.name == "sil-meta"]
+    assert probes, "探针线程应已创建"
+    assert all(t.daemon for t in probes)
+
+
+def test_heartbeat_ticks_independently_of_discovery(caplog) -> None:
+    """心跳由看门狗节拍输出，且带「巡检 #N / 上次巡检 ago」——卡死时 ago 一直变大。"""
+    agent = _agent()
+    agent._discovery_round = 7
+    agent._discovery_last_ts = 1000.0
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent._tick_heartbeat(1030.0) is True   # 首个节拍可打
+        assert agent._tick_heartbeat(1050.0) is False  # 60s 内不重复
+        assert agent._tick_heartbeat(1091.0) is True
+    lines = [r.getMessage() for r in caplog.records if "SIL 发现心跳" in r.getMessage()]
+    assert len(lines) == 2
+    assert "巡检 #7" in lines[0] and "上次 30.0s 前" in lines[0]
+    assert "上次 91.0s 前" in lines[1]
+
+
+def test_heartbeat_reports_patrol_error(caplog) -> None:
+    """巡检失败原因要带进心跳，免得现场只看到"可见 N 轮"却不知道查不到。"""
+    agent = _agent()
+    agent._discovery_last_error = "元数据查询失败"
+    agent._discovery_round = 2
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._log_discovery_heartbeat(now=time.time())
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "异常=元数据查询失败" in text
+
+
+def test_no_session_stats_line_keeps_logging(caplog) -> None:
+    """无会话时 10s 统计行也必须打——否则"没会话"与"桥接卡死"在日志里完全同形。"""
+    agent = _agent()
+    agent._sensor_topic = TOPIC
+    agent._visible_sensor_topics = [TOPIC]
+    agent._discovery_round = 3
+    agent._discovery_last_ts = 100.0
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._log_link_stats(105.0)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 链路：无会话" in text
+    assert "巡检 #3" in text and "上次巡检 5.0s 前" in text
+    assert "发现线程卡死" in text
+
+
+def test_stop_frame_wakes_discovery_and_explains_wait(caplog) -> None:
+    """停止帧后必须立刻唤醒巡检，并明说"在等新一轮"（而非沉默 5s+）。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    agent._sensor_topic = OLD_ROUND
+    agent.admin_client.topics = {OLD_ROUND: None}
+    _boot(agent, sim_id=OLD_SIM, topic=OLD_ROUND)
+    agent.on_message(_env("session", b"", {"phase": "stop", "sim_id": OLD_SIM}), OLD_ROUND)
+    assert agent._rediscover_evt.is_set()          # 巡检线程会被立即唤醒
+    assert agent._await_new_round is True
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent._discover_sensor_topic() == OLD_ROUND
+    assert agent._await_new_round is False         # 只提示一次
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 轮次待换" in text and "已结束" in text
+
+
+def test_rediscover_event_triggers_immediate_patrol() -> None:
+    """stop/断流 set 事件后，30s 周期的巡检必须立刻跑一拍（不等满 interval）。"""
+    agent = _agent(topic_discovery_interval_s=30.0)
+    assert agent.init_kafka() is True
+    before = agent._discovery_round
+    agent._request_rediscover("test")               # 模拟 stop 帧 / 断流
+    deadline = time.time() + 2.0
+    while time.time() < deadline and agent._discovery_round == before:
+        time.sleep(0.02)
+    agent.running = False
+    agent._rediscover_evt.set()                    # 让线程立即退出等待
+    assert agent._discovery_round > before
+
+
+def test_first_short_round_warns_startup_order(caplog) -> None:
+    """首轮只活几秒 = 绑到了停写的旧轮：必须点名启动顺序，且只提示一次。"""
+    agent = _agent()
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        _boot(agent)
+        agent._session_boot_ts = time.time() - 1.0     # 只活了 1s
+        agent.on_message(_env("session", b"", {"phase": "stop", "sim_id": SIM}), TOPIC)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 旧轮警示" in text
+    assert "先起仿真" in text and "停写的旧轮" in text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        _boot(agent, sim_id=OTHER, topic=OTHER_TOPIC)
+        agent._session_boot_ts = time.time() - 1.0
+        agent.on_message(_env("session", b"", {"phase": "stop", "sim_id": OTHER}),
+                         OTHER_TOPIC)
+    assert "SIL 旧轮警示" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
 def test_self_check_names_acl_when_no_topic_visible(caplog) -> None:
     """启动长时间无会话且看不到任何主题 → 点名 ACL / 集群，而不是空等。"""
     agent = _agent()
