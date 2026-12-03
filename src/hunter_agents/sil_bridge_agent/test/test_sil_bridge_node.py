@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import logging
 import os
@@ -278,6 +279,28 @@ class FakeConsumer:
         self.closed = True
 
 
+class FakeAdminClient:
+    """假 AdminClient：与被消费的 Consumer **独立**，模拟 broker 元数据视图。
+
+    V0.2.7 起发现线程不再拿消费消费者的 ``list_topics()`` 查主题（两者共用同一
+    客户端句柄，长超时查询会阻塞 ``poll()``），所以用例把可见主题放在这里。
+    """
+
+    def __init__(self, conf=None):
+        self.conf = conf or {}
+        self.topics = {}
+        self.calls = 0
+        self.raise_on_list = None
+
+    def list_topics(self, timeout=None):
+        self.calls += 1
+        if self.raise_on_list is not None:
+            raise self.raise_on_list
+        return types.SimpleNamespace(
+            topics={name: types.SimpleNamespace(partitions={0: None})
+                    for name in self.topics})
+
+
 class _Fakes:
     """收集假依赖的调用痕迹，供断言。"""
 
@@ -362,7 +385,9 @@ def _install_fakes() -> None:
     pkg("std_msgs")
     mod("std_msgs.msg", Header=_Header)
     mod("tf2_ros", TransformBroadcaster=FakeTF)
-    mod("confluent_kafka", Consumer=FakeConsumer, Producer=FakeProducer)
+    ck = mod("confluent_kafka", Consumer=FakeConsumer, Producer=FakeProducer)
+    ck.__path__ = []                       # 让 confluent_kafka.admin 可被导入
+    ck.admin = mod("confluent_kafka.admin", AdminClient=FakeAdminClient)
 
     pkg("hunter_kafka")
     mod("hunter_kafka.client", make_producer=_fake_make_producer,
@@ -889,6 +914,21 @@ def test_init_kafka_sets_running_before_workers() -> None:
 # ---------------------------------------------------------------------------
 OLD_ROUND = "carla.sim-20261130090000-aaaaaaaa.edge_sensor"
 NEW_ROUND = "carla.sim-20261203112128-bbbbbbbb.edge_sensor"
+OLD_SIM = "sim-20261130090000-aaaaaaaa"      # 与 OLD_ROUND 同轮次的 sim_id
+
+
+def _preset_admin(*topics):
+    """造一个「启动瞬间 broker 上已有这些主题」的 AdminClient 类。
+
+    ``init_kafka()`` 在构造消费者后立刻查元数据，因此预置视图只能发生在构造期
+    （用例 monkeypatch ``mod.AdminClient`` 到它）。
+    """
+    class _Preset(FakeAdminClient):
+        def __init__(self, conf=None):
+            super().__init__(conf)
+            self.topics = dict.fromkeys(topics)
+
+    return _Preset
 
 
 def test_discovery_converges_to_latest_round() -> None:
@@ -897,13 +937,15 @@ def test_discovery_converges_to_latest_round() -> None:
     宽正则 + earliest 会把历史会话整个回放：旧 boot 顶掉当轮会话、旧 map_id
     覆盖航点文件、历史积压堵住当轮数据。收敛靠 sim_id 内嵌的 14 位时间戳
     （定宽字符串字典序 = 时间序，不受两侧时区差影响）。
+
+    V0.2.7：可见主题来自**独立 AdminClient**（不再借消费消费者的句柄）。
     """
     agent = _agent()
     assert agent.init_kafka() is True
     agent.running = False                            # 停掉 discovery 线程自动巡检
     consumer = agent.sensor_consumer
-    consumer.topics = {OLD_ROUND: None, NEW_ROUND: None,
-                       "carla.%s.edge_control" % SIM: None}
+    agent.admin_client.topics = {OLD_ROUND: None, NEW_ROUND: None,
+                                 "carla.%s.edge_control" % SIM: None}
     assert agent._discover_sensor_topic() == NEW_ROUND
     assert consumer.subscribed == [NEW_ROUND]        # 从正则改为实名订阅
     assert set(agent._visible_sensor_topics) == {OLD_ROUND, NEW_ROUND}
@@ -919,11 +961,200 @@ def test_discovery_keeps_regex_when_nothing_visible() -> None:
     assert agent.init_kafka() is True
     agent.running = False
     consumer = agent.sensor_consumer
-    consumer.topics = {"hunter.HUNTER-001.health": None}
+    agent.admin_client.topics = {"hunter.HUNTER-001.health": None}
     consumer.subscribed = []
     assert agent._discover_sensor_topic() == ""
     assert consumer.subscribed == []
     assert agent._sensor_topic == ""
+
+
+# ---------------------------------------------------------------------------
+# 先收敛后订阅（V0.2.7）
+# ---------------------------------------------------------------------------
+# 历史缺陷（V0.2.6）：启动时**先**按宽正则 subscribe，再由发现线程收敛。正则 +
+# earliest 在收敛前的那几秒里已经把 broker 上堆积的九个历史轮次从 offset 0 回放
+# 一遍，旧 boot 帧先到 → 会话绑到旧 sim_id → 控制帧发往旧 edge_control，仿真端
+# 永远 control_received=0。下面几条用例锁住「启动就实名」「查不到才正则」。
+def test_init_kafka_subscribes_named_topic_when_visible(monkeypatch, caplog) -> None:
+    """启动时看得见轮次 → 直接实名订阅最新一轮，**从不**走过正则。"""
+    monkeypatch.setattr(mod, "AdminClient", _preset_admin(OLD_ROUND, NEW_ROUND))
+    agent = _agent()
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent.init_kafka() is True
+    try:
+        consumer = agent.sensor_consumer
+        assert consumer.subscribed == [NEW_ROUND]
+        assert mod.SENSOR_TOPIC_REGEX not in consumer.subscribed
+        assert agent._sensor_topic == NEW_ROUND
+        # 回调必须跟着实名订阅一起挂（漏挂会让分区静默空转）
+        assert callable(consumer.on_assign) and callable(consumer.on_revoke)
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "SIL 订阅收敛：%s" % NEW_ROUND in text
+        assert "（实名）" in text            # 「就绪」行不得再谎报正则
+    finally:
+        agent.running = False
+
+
+def test_init_kafka_falls_back_to_regex_when_admin_fails(monkeypatch, caplog) -> None:
+    """元数据查询失败（ACL/集群）不得阻止启动：退回正则并明说原因。"""
+    class _Broken(FakeAdminClient):
+        def list_topics(self, timeout=None):
+            raise RuntimeError("metadata timeout")
+
+    monkeypatch.setattr(mod, "AdminClient", _Broken)
+    agent = _agent()
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent.init_kafka() is True
+    try:
+        assert agent.sensor_consumer.subscribed == [mod.SENSOR_TOPIC_REGEX]
+        assert agent._sensor_topic == ""
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "SIL 元数据查询失败" in text
+        assert "启动时 broker 未返回任何 carla.*.edge_sensor" in text
+        assert "（正则）" in text
+    finally:
+        agent.running = False
+
+
+def test_converge_retires_stale_session_and_zeroes_old_control() -> None:
+    """换轮次时必须终止旧会话，并向**旧** edge_control 补一帧零速。
+
+    不补：旧轮次会话继续 active，``/cmd_vel`` 继续发往无人订阅的旧主题，日志看
+    上去「一直在发控制」，仿真端永远 control_received=0（2026-12-03 现场）。
+    """
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    _boot(agent, sim_id=OLD_SIM, topic=OLD_ROUND)
+    agent.on_cmd_vel(_twist(2.0, 0.0))
+    assert agent.session.active is True
+    old_topic = "carla.%s.edge_control" % OLD_SIM
+    assert _frames(agent.control_producer)[-1]["linear_x"] == 2.0
+
+    agent.admin_client.topics = {OLD_ROUND: None, NEW_ROUND: None}
+    assert agent._discover_sensor_topic() == NEW_ROUND
+    assert agent.session.active is False             # 旧轮次已停
+    assert agent._boot_logged_sim == ""              # 下一轮 boot 重新报会话开始
+    frames = agent.control_producer.produced
+    assert frames[-1]["topic"] == old_topic         # 零速发往旧主题而非新主题
+    assert _frames(agent.control_producer)[-1]["linear_x"] == 0.0
+    # 旧轮次的迟到帧不得再被接受（否则串实例数据回流）
+    _feed(agent, "ego_state", _ego_payload(), topic=OLD_ROUND)
+    assert agent.session.stats()["active"] is False
+
+
+def test_repeated_boot_logged_once_per_session(caplog) -> None:
+    """仿真端会重发 boot：同一 sim_id 只打一条「会话开始」+ 只装载一次航点。
+
+    V0.2.6 现场：旧 Topic 回放 2 秒刷 15 条会话开始，真正的轮次切换反而看不到。
+    """
+    agent = _agent()
+    applied = []
+    agent._apply_map_waypoints = applied.append
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        for _ in range(5):
+            _boot(agent)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert text.count("SIL 会话开始") == 1
+    assert applied == ["Town03"]
+    # 真正换轮次才重报（并重新装载该地图的航点）
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        _boot(agent, sim_id="sim-20261203112128-bbbbbbbb", topic=NEW_ROUND)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert text.count("SIL 会话开始") == 2
+    assert len(applied) == 2
+
+
+def test_waypoint_permission_error_hints_chown(monkeypatch, caplog) -> None:
+    """EACCES 必须给出可执行的处置命令（否则现场只会看到 Permission denied）。"""
+    def _deny(src, dst):
+        raise PermissionError(errno.EACCES, "Permission denied", dst)
+
+    monkeypatch.setattr(mod.shutil, "copyfile", _deny)
+    with tempfile.TemporaryDirectory() as td:
+        wp_dir = os.path.join(td, "sil_waypoints.d")
+        os.makedirs(wp_dir)
+        _write(os.path.join(wp_dir, "sil_waypoints_Town03.yaml"), "T3\n")
+        agent, target = _wp_agent(td, map_dir=wp_dir, active="active.yaml")
+        with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+            _boot(agent)
+        assert agent.session.active is True          # 权限问题不得炸链路
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "sudo chown $(id -un)" in text and "chmod 664" in text
+    assert target in text
+    assert "巡航仍用旧航点" in text
+
+
+def test_waypoint_other_oserror_has_no_chown_hint(monkeypatch, caplog) -> None:
+    """非权限类 OSError（如目标是目录）不得误导人去 chown。"""
+    def _boom(src, dst):
+        raise IsADirectoryError(errno.EISDIR, "Is a directory", dst)
+
+    monkeypatch.setattr(mod.shutil, "copyfile", _boom)
+    with tempfile.TemporaryDirectory() as td:
+        wp_dir = os.path.join(td, "sil_waypoints.d")
+        os.makedirs(wp_dir)
+        _write(os.path.join(wp_dir, "sil_waypoints_Town03.yaml"), "T3\n")
+        agent, _ = _wp_agent(td, map_dir=wp_dir, active="active.yaml")
+        with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+            _boot(agent)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "航点文件装载失败" in text
+    assert "chown" not in text
+
+
+def test_discovery_heartbeat_reports_state(caplog) -> None:
+    """心跳必须一眼可判「线程活着 / 盯的哪一轮 / 会话绑在哪」。"""
+    agent = _agent()
+    _boot(agent, sim_id=OLD_SIM, topic=OLD_ROUND)
+    agent._sensor_topic = OLD_ROUND
+    agent._visible_sensor_topics = [OLD_ROUND, NEW_ROUND]
+    agent._assigned_partitions = 1
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._log_discovery_heartbeat(now=time.time())
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 发现心跳" in text
+    assert "可见 2 轮" in text and "订阅=%s" % OLD_ROUND in text
+    assert "分区=1" in text and "会话=%s" % OLD_SIM in text
+
+
+def test_discovery_uses_consumer_when_admin_unavailable(caplog) -> None:
+    """缺 confluent_kafka.admin 时退化为消费消费者的元数据（不得发现不了）。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    agent.admin_client = None                        # 模拟无 admin 依赖
+    agent.sensor_consumer.topics = {OLD_ROUND: None}
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent._discover_sensor_topic() == OLD_ROUND
+    assert agent._visible_sensor_topics == [OLD_ROUND]
+
+
+def test_metadata_failure_keeps_current_subscription(caplog) -> None:
+    """查询失败 ≠ 什么都看不见：不得清空可见列表、不得改订阅。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    agent._subscribe_topic(TOPIC)
+    agent._visible_sensor_topics = [TOPIC]
+    agent.admin_client.raise_on_list = RuntimeError("metadata timeout")
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent._discover_sensor_topic() == TOPIC
+    assert agent._visible_sensor_topics == [TOPIC]
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "保持当前订阅" in text
+
+
+def test_admin_client_drops_consumer_only_keys() -> None:
+    """AdminClient 配置里混入消费者专属键会 CONFWARN / _INVALID_ARG——必须剔除。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    conf = agent.admin_client.conf
+    for key in mod.CONSUMER_ONLY_KEYS:
+        assert key not in conf
+    assert conf["bootstrap.servers"] == "fake:9092"
+    assert "__properties_path__" not in conf          # strip_meta 已生效
 
 
 def test_self_check_names_acl_when_no_topic_visible(caplog) -> None:

@@ -47,6 +47,7 @@ Kafka 凭据（Broker/SCRAM/mTLS 证书）**不写在 YAML**，统一来自
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import logging
 import math
@@ -115,6 +116,13 @@ except ImportError:
     HAS_KAFKA = False
 
 try:
+    from confluent_kafka.admin import AdminClient
+    HAS_ADMIN = True
+except ImportError:
+    HAS_ADMIN = False
+    AdminClient = None
+
+try:
     from hunter_kafka.client import make_producer
     from hunter_kafka.config import (
         DEFAULT_BUNDLE_DIR,
@@ -147,6 +155,13 @@ EVENT_LEVEL_BY_TYPE = {
 #: 上行正则订阅（librdkafka：以 ``^`` 开头即按正则匹配 Topic）。
 SENSOR_TOPIC_REGEX = r"^carla\..+\.edge_sensor$"
 
+#: 只属于消费者的配置键：交给 AdminClient 会打 ``CONFWARN``（个别版本直接
+#: ``_INVALID_ARG``）。发现线程建独立 admin 客户端时必须剔除。
+CONSUMER_ONLY_KEYS = (
+    "group.id", "enable.auto.commit", "auto.offset.reset", "session.timeout.ms",
+    "max.poll.interval.ms", "topic.metadata.refresh.interval.ms", "error_cb",
+)
+
 #: 断流事件抑制期（秒）：与 data_agent ``event_min_interval`` 同口径，防事件风暴。
 EVENT_MIN_INTERVAL_S = 10.0
 
@@ -168,14 +183,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "watchdog_ms": 500,               # 传感器断流阈值，与仿真端/safety_guard 同口径
     "sensor_topic_regex": SENSOR_TOPIC_REGEX,
     "consumer_group": "hunter-sil-bridge",
-    # ── Topic 发现与静默自检（V0.2.6）──
+    # ── Topic 发现与静默自检（V0.2.6 / V0.2.7）──
     # carla.* 是每轮仿真按 sim_id 新建的一次性主题，broker 上会长期堆积历史轮次。
     # 宽正则 + earliest 会把历史会话整个回放（旧 boot 顶掉当轮会话、旧 map_id 覆盖
-    # 航点文件、历史积压堵住当轮数据），故每 interval 秒用 list_topics() 收敛到
-    # 「最新一轮」的实名订阅；同一条线程还负责把「看不见 Topic」「拿不到分区」这
-    # 两种完全静默的失败点名（它们的现场日志此前与正常启动完全同形）。
+    # 航点文件、历史积压堵住当轮数据）。V0.2.7 改为**启动即收敛**：看得见就直接
+    # 实名订阅最新一轮，一个都看不见才退回正则；发现线程持续巡检（换轮次自动跟上、
+    # 并终止旧会话），同时把「看不见 Topic」「拿不到分区」两种完全静默的失败点名。
     "topic_discovery_interval_s": 5.0,
     "topic_discovery_timeout_s": 5.0,
+    # 发现线程心跳：不产出时现场无法区分「没变化」与「线程已死」（V0.2.6 教训）。
+    "discovery_heartbeat_s": 60.0,
     "silence_warn_interval_s": 30.0,
     # ── ROS 话题映射（默认值取自 sensor_params.yaml，**不新增接口**）──
     "lidar_topic": "/lidar_points",
@@ -255,7 +272,8 @@ class SilBridgeAgent:
         self._publish_errors = 0
         self._stale_logged = False
 
-        # ── 订阅收敛与静默自检（V0.2.6）──
+        # ── 订阅收敛与静默自检（V0.2.6 / V0.2.7）──
+        self.admin_client: Any = None      # 独立元数据客户端（不参与消费）
         self._sensor_topic = ""           # 已收敛到的实名 Topic（空 = 仍用正则）
         self._visible_sensor_topics: List[str] = []
         self._assigned_partitions = 0     # 由 on_assign / on_revoke 维护
@@ -264,6 +282,8 @@ class SilBridgeAgent:
         # 首次静默告警延迟一个周期（启动瞬间的「无会话」是正常态，不该刷 WARN）
         self._last_silence_warn = self._start_ts
         self._first_frame_logged = False
+        # 已打过「会话开始」的 sim_id：仿真端会重发 boot，不能每帧都打一条 INFO
+        self._boot_logged_sim = ""
 
     # ------------------------------------------------------------------
     # ROS2
@@ -364,8 +384,30 @@ class SilBridgeAgent:
         conf["error_cb"] = self._on_consumer_error
         return conf
 
+    def _build_admin_client(self, sensor_conf: Dict[str, Any]) -> Any:
+        """独立 AdminClient（只做 list_topics，**不参与消费**）。
+
+        为何不能直接用消费消费者的 ``list_topics()``：两者共用同一个客户端句柄，
+        元数据查询最长会等 ``topic_discovery_timeout_s``，消费线程的 ``poll()`` 只能
+        排队。2026-12-03 现场的表现是「首轮收敛后发现线程再无任何输出」——分不清是
+        真的没变化还是线程卡死/已死。独立连接把这个耦合从根上切掉。
+
+        消费者专属键必须剔除（见 ``CONSUMER_ONLY_KEYS``）；``error_cb`` 也不挂，
+        admin 的失败由 ``list_topics`` 异常体现。构建失败返回 None，发现退回旧路径。
+        """
+        if not HAS_ADMIN:
+            return None
+        conf = strip_meta(sensor_conf)
+        for key in CONSUMER_ONLY_KEYS:
+            conf.pop(key, None)
+        try:
+            return AdminClient(conf)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SIL AdminClient 构建失败（发现退化为消费消费者查询）：%s", exc)
+            return None
+
     def init_kafka(self) -> bool:
-        """建传感器消费者（正则订阅）+ 控制生产者 + 事件生产者。
+        """建传感器消费者（先收敛后订阅）+ 控制生产者 + 事件生产者。
 
         ``carla.*`` 直接用 confluent_kafka（**不走 topic_name() 契约**）；
         ``hunter.<vid>.event`` 走 make_producer（现有契约，acks=all）。
@@ -401,14 +443,24 @@ class SilBridgeAgent:
                     "max.poll.interval.ms": "30000",
                 })
             self.sensor_consumer = Consumer(self._consumer_conf(sensor_conf))
-            # 先按正则订阅保证不退化（发现失败也能工作），紧接着由 discovery 线程
-            # 收敛到「最新一轮」的实名 Topic——见 _discover_sensor_topic()。
+            self.admin_client = self._build_admin_client(sensor_conf)
+            # ⚠ V0.2.7：**先收敛、后订阅**。V0.2.6 是「先按正则订阅、再由发现线程
+            #   收敛」，而正则 + earliest 在收敛前的几秒里已经把 broker 上堆积的
+            #   全部历史轮次从 offset 0 回放了一遍：旧 boot 帧先到 → 会话被旧 sim_id
+            #   绑住 → 控制帧发往旧 edge_control，仿真端永远收不到（2026-12-03
+            #   13:50:21 一次拿到 9 个历史分区，会话绑到 11-14 的旧轮）。
+            #   看得见就只订最新一轮；一个都看不见（仿真端还没建主题）才退回正则，
+            #   由发现线程在主题出现后立即收敛（不会再把历史回放一遍）。
             # on_assign 是「是否真的拿到分区」的唯一可观测点：同 group 的第二个消费者
             # 会静默空转，不挂回调时两种情形在日志里完全同形。
-            self.sensor_consumer.subscribe(
-                [cfg["sensor_topic_regex"]],
-                on_assign=self._on_sensor_assign, on_revoke=self._on_sensor_revoke)
-            self._subscribe_ts = time.time()
+            if not self._discover_sensor_topic():
+                self.sensor_consumer.subscribe(
+                    [cfg["sensor_topic_regex"]],
+                    on_assign=self._on_sensor_assign, on_revoke=self._on_sensor_revoke)
+                self._subscribe_ts = time.time()
+                logger.info(
+                    "SIL 订阅：%s（正则；启动时 broker 未返回任何 carla.*.edge_sensor，"
+                    "发现线程会在它出现后收敛到实名 Topic）", cfg["sensor_topic_regex"])
 
             # 控制回传：acks=1（高频低延迟，与仿真端 edge_sensor 同档）
             control_conf = load_conf(
@@ -438,8 +490,10 @@ class SilBridgeAgent:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("health producer 构建失败：%s", exc)
 
-        logger.info("SIL Kafka 就绪：订阅 %s（正则），控制回传 carla.{sim_id}.edge_control",
-                    cfg["sensor_topic_regex"])
+        # 订阅口径按实际结果打印：启动时已收敛就打实名，否则才是正则（V0.2.7）。
+        logger.info("SIL Kafka 就绪：订阅 %s（%s），控制回传 carla.{sim_id}.edge_control",
+                    self._sensor_topic or cfg["sensor_topic_regex"],
+                    "实名" if self._sensor_topic else "正则")
         # ⚠ V0.2.6：三个工作线程的循环条件都是 ``self.running``，**必须在启动线程之前**
         #   置位。历史缺陷（≤V0.2.5）：``self.running = True`` 写在 run() 里
         #   init_kafka() 之后，而线程正是在这里启动的 —— 线程一创建就判 False 直接
@@ -507,46 +561,102 @@ class SilBridgeAgent:
         logger.debug("SIL 分区已收回：%d 个（同 group 可能有第二个消费者）",
                      len(list(partitions or ())))
 
+    def _metadata_topics(self) -> Optional[List[str]]:
+        """broker 可见主题名（AdminClient 优先，缺依赖时才退回消费消费者）。
+
+        返回 ``None`` 表示**查询失败**（保持现状，不清空可见列表），与「查询成功但
+        一个都没有」（返回 ``[]``）必须区分：后者才是 ACL / 另一个集群的证据。
+        """
+        client = self.admin_client or self.sensor_consumer
+        if client is None:
+            return None
+        timeout = float(self.config.get("topic_discovery_timeout_s", 5.0))
+        try:
+            metadata = client.list_topics(timeout=timeout)
+        except Exception as exc:  # noqa: BLE001  元数据查不到不等于消费失败
+            logger.warning("SIL 元数据查询失败（%s），保持当前订阅", exc)
+            return None
+        return list(getattr(metadata, "topics", {}) or {})
+
+    def _subscribe_topic(self, topic: str) -> bool:
+        """实名订阅单个 Topic（rebalance 回调必须一直挂着，否则分区静默空转）。"""
+        consumer = self.sensor_consumer
+        if consumer is None:
+            return False
+        try:
+            consumer.subscribe([topic], on_assign=self._on_sensor_assign,
+                               on_revoke=self._on_sensor_revoke)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SIL 订阅失败（%s）：%s", topic, exc)
+            return False
+        self._sensor_topic = topic
+        self._assigned_partitions = 0
+        self._subscribe_ts = time.time()
+        self._first_frame_logged = False      # 换轮次后要重新报首帧
+        return True
+
+    def _retire_stale_session(self, previous: str, latest: str) -> None:
+        """收敛换轮次时终止旧会话，并给**旧** edge_control 补一帧零速。
+
+        V0.2.6 现场：会话被旧轮 boot 绑住后，控制帧一直发往
+        ``carla.<旧 sim_id>.edge_control``，而仿真端在听当轮主题——车端看起来
+        “一直在发控制”，仿真端永远 ``control_received=0``。换轮次必须主动收尾。
+        """
+        stats = self.session.stats()
+        if not stats["active"]:
+            return
+        old_sim = stats["sim_id"]
+        self.session.close()                  # 置停 + 欠一帧零速（control_topic 仍指旧轮）
+        try:
+            self._flush_stop_zero()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("旧轮次零速收尾异常：%s", exc)
+        self._boot_logged_sim = ""
+        self._last_ego = None
+        logger.info(
+            "SIL 会话切换：结束旧轮次 sim_id=%s（%s → %s，已向旧 edge_control 补一帧零速）",
+            old_sim or "-", previous or "正则", latest)
+
     def _discover_sensor_topic(self) -> str:
-        """把订阅收敛到 broker 上「最新一轮」的 ``carla.{sim_id}.edge_sensor``。
+        """收敛到 broker 上「最新一轮」的 ``carla.{sim_id}.edge_sensor``。
 
         ``carla.*`` 是每轮仿真按 sim_id 新建的一次性主题，broker 会长期堆积历史
         轮次。宽正则 + ``earliest`` 会把历史会话整个回放（旧 boot 顶掉当轮会话、
         旧 ``map_id`` 覆盖航点文件、历史积压堵住当轮数据），所以只要看得见 Topic
         列表，就改成**实名订阅最新一轮**（sim_id 内嵌 14 位时间戳，字典序即时间序）。
 
-        返回当前绑定的话题；看不见/查不到返回空串。所有失败只 WARN，绝不打断消费。
+        V0.2.7：本方法同时是**启动时的首轮订阅入口**（init_kafka 先调它、再决定是否
+        退回正则），且换轮次时会终止旧会话。返回当前绑定的实名 Topic；看不见或查询
+        失败返回空串/原值。所有失败只 WARN，绝不打断消费。
         """
-        consumer = self.sensor_consumer
-        if consumer is None:
+        if self.sensor_consumer is None:
             return ""
-        timeout = float(self.config.get("topic_discovery_timeout_s", 5.0))
-        try:
-            metadata = consumer.list_topics(timeout=timeout)
-        except Exception as exc:  # noqa: BLE001  元数据查不到不等于消费失败
-            logger.warning("SIL 元数据查询失败（%s），继续按正则订阅等待", exc)
-            return ""
-        visible = list(getattr(metadata, "topics", {}) or {})
+        visible = self._metadata_topics()
+        if visible is None:
+            return self._sensor_topic
         candidates = sensor_topic_candidates(visible)
         self._visible_sensor_topics = candidates
         latest = latest_sensor_topic(candidates)
         if not latest or latest == self._sensor_topic:
             return latest
-        self._sensor_topic = latest
-        self._assigned_partitions = 0
-        self._subscribe_ts = time.time()
-        try:
-            consumer.subscribe([latest], on_assign=self._on_sensor_assign,
-                               on_revoke=self._on_sensor_revoke)
-        except Exception as exc:  # noqa: BLE001
-            self._sensor_topic = ""
-            logger.warning("SIL 订阅收敛失败（%s），继续按正则订阅", exc)
-            return ""
+        previous = self._sensor_topic
+        if not self._subscribe_topic(latest):
+            return previous
         logger.info(
-            "SIL 订阅收敛：%s（可见 %d 轮：%s）；宽正则 + earliest 会回放旧会话，只订最新一轮",
+            "SIL 订阅收敛：%s（可见 %d 轮：%s）；只订最新一轮，历史轮次不再回放",
             latest, len(candidates),
             ", ".join(sim_id_from_topic(t) or t for t in candidates))
+        self._retire_stale_session(previous, latest)
         return latest
+
+    def _log_discovery_heartbeat(self, now: float) -> None:
+        """发现线程心跳：一眼判断「线程活着」「收到哪一轮」「会话绑在哪」。"""
+        stats = self.session.stats(now)
+        logger.info(
+            "SIL 发现心跳：可见 %d 轮，订阅=%s，分区=%d，会话=%s，传感器 age=%sms",
+            len(self._visible_sensor_topics), self._sensor_topic or "正则",
+            self._assigned_partitions, stats["sim_id"] or "-",
+            stats["sensor_age_ms"])
 
     def _diagnose_silence(self, now: float) -> None:
         """启动后长时间无会话的「三口径」自检（V0.2.6）。
@@ -593,12 +703,20 @@ class SilBridgeAgent:
 
         必须持续巡检而非只跑一次：新一轮仿真换了 sim_id，同进程也要能认出来
         （否则会话一直绑定在已停写的旧 Topic 上，看起来像「控制不复位」）。
+        每 ``discovery_heartbeat_s`` 打一条心跳——V0.2.6 的教训是：巡检线程一旦
+        不产出，现场无法区分「没变化」与「线程已死」。
         """
         interval = float(self.config.get("topic_discovery_interval_s", 5.0))
+        heartbeat = float(self.config.get("discovery_heartbeat_s", 60.0))
+        last_beat = 0.0
         while self.running:
             try:
                 self._discover_sensor_topic()
-                self._diagnose_silence(time.time())
+                now = time.time()
+                self._diagnose_silence(now)
+                if heartbeat > 0.0 and now - last_beat >= heartbeat:
+                    last_beat = now
+                    self._log_discovery_heartbeat(now)
             except Exception as exc:  # noqa: BLE001  发现失败绝不影响消费
                 logger.warning("SIL Topic 发现异常（不影响消费循环）：%s", exc)
             time.sleep(max(1.0, interval))
@@ -680,7 +798,15 @@ class SilBridgeAgent:
             logger.info("地图 %s 航点已装载：%s → %s（下次 start_mapping_cruise 热重载生效）",
                         map_id, source, target)
         except OSError as exc:
-            logger.warning("航点文件装载失败（不影响链路）：%s", exc)
+            hint = ""
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                # 现场最常见：活动文件是部署时 sudo cp 出来的 root 文件，桥接以普通
+                # 用户运行，copyfile 直接 EACCES —— 结果航点永远停在旧图（Town10HD
+                # 占位点）上，车跑得飞快且与场景无关，而日志只有一句 Permission denied。
+                hint = ("（属主问题：活动文件通常是 sudo cp 出来的 root 文件，而桥接以"
+                        "普通用户运行。处置：sudo chown $(id -un) %s && sudo chmod 664 %s）"
+                        % (target, target))
+            logger.warning("航点文件装载失败（不影响链路，但巡航仍用旧航点）：%s%s", exc, hint)
 
     def on_message(self, raw: Any, topic: str) -> None:
         """处理一条上行信封（会话帧先于准入判定，迟到帧也必须按序执行）。"""
@@ -696,12 +822,19 @@ class SilBridgeAgent:
             phase = self.session.handle_session(envelope)
             if phase == "boot":
                 stats = self.session.stats()
-                logger.info("SIL 会话开始：sim_id=%s scene=%s map=%s watchdog=%dms",
-                            stats["sim_id"], stats["scene_id"], stats["map_id"],
-                            stats["watchdog_ms"])
-                self._last_ego = None
-                self._apply_map_waypoints(stats["map_id"])
+                sim_id = stats["sim_id"]
+                # 仿真端会重发 boot（重连 / 确保收到）：**同一 sim_id 的重复 boot
+                # 只算一次**——否则每 100ms 一条「会话开始」+ 一次航点装载，日志
+                # 被刷爆且看不出真正的轮次切换（V0.2.6 旧 Topic 回放 2 秒刷了 15 条）。
+                if sim_id != self._boot_logged_sim:
+                    self._boot_logged_sim = sim_id
+                    logger.info("SIL 会话开始：sim_id=%s scene=%s map=%s watchdog=%dms",
+                                sim_id, stats["scene_id"], stats["map_id"],
+                                stats["watchdog_ms"])
+                    self._last_ego = None
+                    self._apply_map_waypoints(stats["map_id"])
             elif phase == "stop":
+                self._boot_logged_sim = ""       # 同一实例重连时重新报「会话开始」
                 logger.info("SIL 会话结束：sim_id=%s（补一帧零速后停发）", self.session.sim_id)
                 self._flush_stop_zero()
             return

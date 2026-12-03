@@ -5383,3 +5383,78 @@ ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger
 - `User_Manual.md`：版本头；§11.4 排查清单第 0 步补「**完全静默**（连 `SIL 链路` 统计行都没有）≠ 偏移问题，按四行锚点查」；§11.5 链路判读补 `SIL 分区已分配` / `SIL 首帧到达` 两行对照。
 - `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增两行（整场静默=线程秒退 / 看见主题却无分区=重复消费者）。
 
+
+## V0.2.7（Date：2026-12-03）
+
+**主题：把「先订阅后收敛」倒过来——启动即实名订阅最新一轮；发现线程换独立 AdminClient + 心跳日志；换轮次主动终止旧会话；会话/航点日志去刷屏并给出权限处置命令**
+
+### 一、现象与定性
+
+- **现象（2026-12-03 13:50:16–13:50:24 现场，与 V0.2.6 修复后同一场）**：车端已不再完全静默（`SIL 订阅收敛`、`SIL 分区已分配`、`SIL 首帧到达`、`SIL 会话开始` 都出现了），但仿真端 `control_received=0`；同时 `SIL 会话开始` 在 2 s 内刷了十多条，`SIL 链路` 统计行始终没出现。
+- **定性 1（顺序缺陷，本版根因）**：V0.2.6 实现成「**先**按宽正则 `subscribe()`、**再**由发现线程收敛」。而 `auto.offset.reset=earliest`，正则一挂上 librdkafka 就按元数据把 broker 上**全部** `carla.*.edge_sensor` 纳入分配并各自从 offset 0 回放：现场一次拿到 **9 个历史分区**，首帧来自 `sim-20261201070549`（11-14 的旧轮），收敛后绑到 `sim-20261203012031`（01:20 的旧轮），而当轮是 `sim-20261203130539-56ac26b0`（13:50:16.3 才创建）。旧 boot 帧先到就把会话绑死，控制帧全部发往 `carla.sim-20261203012031-….edge_control`，仿真端在听当轮主题 ⇒ `control_received=0` **必然**，与被测栈无关。
+- **定性 2（发现线程首轮后再无产出）**：`_discover_sensor_topic()` 当时借的是**消费消费者**的 `consumer.list_topics(timeout=5)`——两者共用一个客户端句柄，元数据查询期间消费线程的 `poll()` 只能排队；叠加「没变化就不打日志」，现场无法区分「真的没变化」与「线程已死」，整段日志里连一条 `SIL 自检` 都没有（30 s 周期本该触发）。
+- **定性 3（航点永远没换）**：`[Errno 13] Permission denied: '/etc/hunter/sil_waypoints.yaml'`。活动文件通常是部署时 `sudo cp` 出来的 root 文件，而桥接以普通用户运行 ⇒ `copyfile` EACCES，boot 的地图航点从未生效，`auto_mission` 一直用旧图（Town10HD）的 4 个占位航点，于是出现与本场景无关的 **9.17 m/s 超速**与 0.62 m 最小安全距离。
+- **定性 4（日志误导）**：仿真端重发 boot（重连/确保收到）时每 100 ms 打一条 `SIL 会话开始`，真正的轮次切换反而被淹没；`auto_mission` 的 `[建图] 非 AUTO/health=CRITICAL，暂停巡航` 把 `behavior.mode != AUTO`（SIL 常态抖动）与 `health=CRITICAL`（SIL 下根本没有发布者）写成一句话，现场一律误导向 health。
+
+### 二、变更
+
+| # | 位置 | 变更 | 解决什么 |
+|---|---|---|---|
+| 1 | `sil_bridge_agent.py::init_kafka()` | **先 `_discover_sensor_topic()`、后订阅**：看得见就实名订阅最新一轮，一个都看不见（仿真端尚未建主题）才退回正则 | 历史轮次回放 → 旧 boot 抢绑会话 → 控制发往旧 `edge_control` |
+| 2 | 新增 `_build_admin_client()` + `CONSUMER_ONLY_KEYS` | 独立的 `confluent_kafka.admin.AdminClient` 专做 `list_topics`；构造前 `strip_meta` 并剔除消费者专属键（`group.id` / `enable.auto.commit` / 偏移与超时 / `error_cb`） | 解开「元数据查询 vs `poll()`」的句柄耦合；避免 CONFWARN / `_INVALID_ARG` |
+| 3 | 新增 `_metadata_topics()` | 三态语义：`None`=查询失败（保持现状、**不清空**可见列表）、`[]`=查询成功但一个都没有（才是 ACL/集群证据） | 把「查不到」和「看不见」分开，不因一次超时误判成 ACL |
+| 4 | 新增 `_retire_stale_session()` | 收敛换轮次时 `session.close()` → 向**旧** `edge_control` 补恰好一帧零速 → 清 `_boot_logged_sim`/`_last_ego`，打 `SIL 会话切换` | 换轮次后旧会话仍 active、控制继续发往无人订阅的旧主题 |
+| 5 | 新增 `_log_discovery_heartbeat()` + `discovery_heartbeat_s` | 每 60 s 一条 `SIL 发现心跳：可见 N 轮，订阅=…，分区=…，会话=…，传感器 age=…ms` | 「真的没变化」与「巡检线程已死」从此可分辨 |
+| 6 | `on_message()` boot 分支 | 同一 `sim_id` 的重复 boot **只**打一条 `SIL 会话开始` + 只装载一次航点；`stop` 时清标记（重连可再报） | boot 重发刷屏、轮次切换被淹没 |
+| 7 | `_apply_map_waypoints()` | EACCES/EPERM 时追加处置命令 `sudo chown $(id -un) … && sudo chmod 664 …`；WARN 文案改为「不影响链路，但巡航仍用旧航点」 | 现场只看到 `Permission denied`，不知道航点其实一直没换 |
+| 8 | `init_kafka()` 收尾日志 | `SIL Kafka 就绪：订阅 …（实名|正则）` 按**实际**订阅口径打印 | 实名订阅时仍打印「（正则）」，让验收锚点自相矛盾 |
+| 9 | `config/sil_bridge_params.yaml` | 发现段注释升 V0.2.6/V0.2.7；新增 `discovery_heartbeat_s: 60.0` | 现场可调，无需改代码 |
+| 10 | `auto_mission_node.cpp`（mapping 停巡） | `pause = (mode != AUTO) || health_critical`，日志拆成 `behavior.mode=%s（%s）` + 仅 CRITICAL 时追加 `；health=CRITICAL` | 把 mode 抖动误读成 health 危急，浪费排查时间 |
+
+不变项：`auto.offset.reset=earliest`、`topic.metadata.refresh.interval.ms=5000`、`enable.auto.commit=true`、控制回传 `acks=1`、上下行 topic 契约、事件/health 通道；**不新增任何 ROS 话题/服务/消息**，桥接仍不加工控制量。
+
+### 三、约束（**上线前务必读**）
+
+- **启动顺序不可回退**：如果桥接比仿真端**先**起，启动瞬间 broker 上没有任何 `carla.*.edge_sensor`，仍会走正则；此时必须盯 `SIL 订阅收敛：…`（或 `SIL 发现心跳` 里 `订阅=` 变成实名）确认已经切过去，否则历史轮次仍可能被回放。
+- **`AdminClient` 依赖**：`confluent-kafka` ≥ 1.x 自带 `confluent_kafka.admin`；缺失时打 `SIL AdminClient 构建失败（发现退化为消费消费者查询）` 并自动退化，链路不受影响（但会回到 V0.2.6 的句柄耦合）。
+- **心跳不是可选项**：`SIL 发现心跳` 消失 = 发现线程已死（或 `discovery_heartbeat_s <= 0`）。验收时先确认这条在，再看其它。
+- **航点属主**：`/etc/hunter/sil_waypoints.yaml` 必须与运行桥接的用户同属主且可写（`ls -l` 看属主，`sudo chown $(id -un) … && sudo chmod 664 …`）。只改权限不改属主时仍可能失败。
+- **安全红线不变**：实车模式严禁启用 SIL launch / `sil-bridge.service`（双发布者抢话题可致实车误动作）；联调结束 `stop`+`disable`，并确认 `pgrep -af sil_bridge_node` 为空。
+
+### 四、验证与部署
+
+本机单测（无需 ROS/Kafka）：`cd src/hunter_agents/sil_bridge_agent && python -m pytest test -q` → **142 passed**（新增 10 例：启动即实名订阅、元数据失败退正则、换轮次终止旧会话并向旧主题补零速、重复 boot 只打一条、EACCES 提示 `chown`、非权限 OSError 不误导、发现心跳、admin 缺失退化、查询失败保持订阅、AdminClient 剔除消费者专属键）。`flake8` 仅余既有 `tools/gen_sil_waypoints.py:46 F401`（非本版引入，未改动）。
+
+```bash
+# 车端（纯 Python，symlink 即生效；仍建议显式重编以刷新 install 布局）
+colcon build --symlink-install --packages-select sil_bridge_agent auto_mission
+sudo cp src/hunter_agents/sil_bridge_agent/scripts/sil-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo chown $(id -un) /etc/hunter/sil_waypoints.yaml && sudo chmod 664 /etc/hunter/sil_waypoints.yaml
+
+# 联调一轮（建议先起仿真端、确认 carla.*.edge_sensor 已建，再起车端栈）
+sudo systemctl stop hunter-edge
+ros2 launch hunter_bringup hunter_sil.launch.py
+ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger
+```
+
+### 五、验收口径（按序看这五行，缺哪行查哪段）
+
+| # | 车端日志 | 含义 / 缺了怎么办 |
+|---|---|---|
+| 1 | `SIL Kafka 就绪：订阅 carla.{sim_id}.edge_sensor（实名）` | 启动时已收敛到当轮。若打的是 `（正则）` ⇒ 启动早于仿真建主题，盯第 2 行 |
+| 2 | `SIL 订阅收敛：carla.{sim_id}.edge_sensor（可见 N 轮：…）` | 收敛完成，历史轮次不再回放。**启动即实名时没有此行是正常的** |
+| 3 | `SIL 首帧到达：topic=… offset=0` | 真的有帧（offset 0 = boot）。首帧 topic 的 sim_id 必须等于当轮 `sim_id` |
+| 4 | 仅 **1** 条 `SIL 会话开始：sim_id=… map=…`，随后每 10 s 一条 `SIL 链路：…` | 会话绑在**当轮**。多条 ⇒ 仍在回放旧轮次；换轮次会看到 `SIL 会话切换：结束旧轮次 …` |
+| 5 | 每 60 s 一条 `SIL 发现心跳：可见 N 轮，订阅=…，分区=…，会话=…` | 发现线程活着。仿真端 `control_received` 应 5~10 s 内 > 0 |
+
+仍未闭环时按序查：`control_received=0` 且第 3 行 topic 的 sim_id ≠ 当轮 ⇒ 订阅顺序/发现未生效；`control_received > 0` 但车不动 ⇒ 回退 `User_Manual.md` §11.4 门控链（含 `start_mapping_cruise` 是否真的调用）；`[Build] 航点文件装载失败` ⇒ 按日志里的 `chown` 命令处置后**重新发一次** boot 或 `start_mapping_cruise`（航点只在热重载时生效）。
+
+### 六、文档同步
+
+三册升 **V2.37**（基线 V0.2.7）：
+
+- `README.md`：版本头；§15.9 快速验证新增「V0.2.7 先收敛后订阅 + 发现心跳 + 换轮次收尾」告警块。
+- `User_Manual.md`：版本头；§11.4 排查清单补「启动顺序（先仿真后车端）」与「航点文件属主」两条；§11.5 链路判读补 `SIL 订阅收敛` / `SIL 会话切换` / `SIL 发现心跳` 三行对照。
+- `Deployment_Guide.md`：版本头与变化块；§9.4 起栈步骤注明**先仿真后车端**；§9.7 故障表新增三行（控制发往旧 `edge_control`=回放了历史轮次 / `SIL 发现心跳` 缺失=发现线程已死 / 航点 `Permission denied`=属主问题）。
+

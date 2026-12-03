@@ -1114,11 +1114,19 @@ void AutoMissionNode::mainLoop()
     if (estop_snap && tryReleaseSelfEstop()) {
       estop_snap = false;
     }
-    const bool pause = (behavior.mode != "AUTO") || (health.overall_status == "CRITICAL");
+    // V0.2.7：两个暂停因必须分开打。旧文案把「非 AUTO」与「health=CRITICAL」写成
+    //   一句话，SIL 现场看到「health=CRITICAL」会去查健康上报（实际上 health 根本没有
+    //   发布者、条件从未成立），真实原因是 decision_making 因 /chassis/state 断流而
+    //   在 ESTOP/AUTO 之间抖动——排查方向被误导到完全无关的链路上。
+    const char * mode_why = (behavior.mode == "AUTO") ? "AUTO" : "需 AUTO";
+    const bool health_critical = (health.overall_status == "CRITICAL");
+    const bool pause = (behavior.mode != "AUTO") || health_critical;
     mapping_paused_.store(pause);
     if (pause) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000,
-        "[建图] 非 AUTO/health=CRITICAL，暂停巡航（状态保持 MAPPING），可随时遥控接管");
+        "[建图] 暂停巡航：behavior.mode=%s（%s）%s——状态保持 MAPPING，可随时遥控接管",
+        behavior.mode.c_str(), mode_why,
+        health_critical ? "；health=CRITICAL" : "");
     }
     if (state_ != MissionState::MAPPING) {
       state_ = MissionState::MAPPING;
