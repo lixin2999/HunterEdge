@@ -5586,3 +5586,68 @@ source install/setup.bash && ros2 launch hunter_bringup hunter_sil.launch.py
 - `README.md`：版本头；§15.9 快速验证新增「V0.2.9 AdminClient 自愈（超时收紧 + 连续失败重建 + daemon 退役）」告警块；单测数 150→156。
 - `User_Manual.md`：版本头；§11.4 新增第 0g 行（心跳正常但每轮元数据失败 + 可见轮次冻结 = admin 挂死，V0.2.9 自动重建）；§11.5 判读表新增 `SIL AdminClient 已重建` 行。
 - `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（巡检在涨但元数据每轮失败 + 可见轮次冻结 = AdminClient 挂死不重建）。
+
+## V0.2.10（Date：2026-12-03）
+
+**主题：元数据回退——新建 admin 连接挂死时，借消费者既有连接完成收敛（无会话期回退 + 降级态重试节拍）**
+
+### 一、现象与定性
+
+现场第三轮（14:59~15:00，V0.2.9 已部署）：重建按期触发（14:59:38 / 15:00:11 两条
+`SIL AdminClient 已重建`），但**新句柄**的 `list_topics` 仍每轮超 6s 硬截止、可见轮次
+冻结 12；当轮主题 `sim-20261203065935-50b6e989` 约 14:59:35~50 创建后始终不被发现
+→ 无会话 → 无 `/cmd_vel` → 仿真端 30s 首帧控制超时 failed。
+
+对照证据（同场日志）：消费者既有连接 14:59:06 拿到分区、14:59:07 收到帧；data_agent
+producer 既有连接 14:59:04 首次投递成功、其后 1Hz health 整场无投递失败；仿真机自身
+客户端 14:59:43~46 连接并拿到分区（broker 元数据服务本身可用）。定性：挂的是
+**「新建 admin 连接 / 其元数据请求」这一层**，不是句柄层——V0.2.9 的句柄重建救不到；
+而既有连接（group 心跳 / 持续投递保活）整场可用。另启动顺序复发：车端栈 14:59:02
+起、当轮主题约 33s 后才建，收敛回放旧轮 `c26b2fe1` 的 boot（旧轮警示、会话存活 0.6s）。
+
+结论：收敛层补一条**不依赖新建连接**的回退路径；连接层根因需车端取证（见五）。
+
+### 二、变更
+
+| 文件 | 变更 |
+| --- | --- |
+| `sil_bridge_agent.py` `_metadata_topics` | admin 失败且无会话时转 `_metadata_fallback`；降级态跳过 admin、每 `admin_degraded_retry_rounds` 轮重试一次，成功切回并打 `SIL AdminClient 已恢复` |
+| `sil_bridge_agent.py` 新增 `_metadata_fallback` | 借传感器消费者**既有连接** `list_topics`（硬截止 `metadata_fallback_timeout_s`，默认 2s）；只采纳非空视图，空视图＝无证据保持现状；**会话期绝不借** |
+| `sil_bridge_agent.py` `_discover_sensor_topic` | 心跳异常列降级态显示 `元数据回退（消费者既有连接）` |
+| `DEFAULT_CONFIG` / `sil_bridge_params.yaml` | 新增 `metadata_fallback_timeout_s: 2.0`（<=0 关闭）、`admin_degraded_retry_rounds: 12` |
+| `test_sil_bridge_node.py` | 新增 6 条回归（回退接管 / 会话期不借 / 降级重试节拍 / 重试失败留降级 / 配置关闭 / 空视图保持订阅），156→162 |
+
+### 三、约束
+
+1. **会话期绝不借消费者句柄**：`list_topics` 占用 `poll()`，超 watchdog 500ms 即断流误判停发 ROS 帧；会话期保留 V0.2.9 重建自愈路径。
+2. 回退只采纳**非空**视图：既有连接也一个主题都看不见时按「无证据」处置（返回 None 保持订阅），与查询失败同口径，不得清空可见列表。
+3. 回退接管即清零 `_meta_fail_streak`，停止无会话期的重建风暴（每次重建＝一个挂死探针 + 一个退役句柄）；降级态重试失败仍按阈值重建，频率≈重试节拍×阈值，有界。
+4. 回退同样走 V0.2.8 硬截止（daemon 探针 + Event）：回退挂死只丢一轮巡检，不带走心跳/自检。
+5. 本版是**收敛层韧性**，不是连接层根因修复：admin 与既有连接均不可用（`SIL 元数据回退亦失败`）时按五取证查 broker / 网络路径。
+
+### 四、验证与部署
+
+- `python -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **162 passed**。
+- 车端：`colcon build --symlink-install --packages-select sil_bridge_agent` 后重启车端栈（systemd 与手工 launch 二选一）。
+- 无新增 ROS 接口、无凭据变更；回退开关与重试节拍均在 `sil_bridge_params.yaml`。
+
+### 五、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | `SIL 元数据回退已启用：AdminClient 不可用，改借传感器消费者既有连接查询` | 回退接管；其后心跳异常列＝元数据回退（消费者既有连接） |
+| 2 | 心跳 `可见 N 轮` 恢复增长 + `SIL 订阅收敛` 换当轮 | 收敛恢复不再依赖新建 admin 连接；仍冻结 ⇒ 既有连接亦不可用（看 `SIL 元数据回退亦失败`） |
+| 3 | `SIL AdminClient 已恢复：元数据查询切回 admin 连接（回退解除）` | 节拍重试自愈；长期不出现亦正常（降级态可长期运行） |
+| 4 | 仅 1 条 `SIL 会话开始` + 仿真端 `control_received` 5~10s 内 >0 | 闭环恢复；首帧 topic 的 sim_id 必须等于当轮 |
+
+仍未闭环时按序查（连接层取证，车端执行）：`ss -tnp | grep 9093` 看既有连接状态；
+`timeout 8 openssl s_client -connect 192.168.31.35:9093 -cert /etc/hunter/kafka/client-cert.pem -key /etc/hunter/kafka/client-key.pem` 新建连接对照（挂起 ⇒ 新建连接建立层，查中间 NAT/防火墙与 broker accept）；
+`py-spy dump --pid $(pgrep -f sil_bridge_node)` 看 sil-meta 探针挂点；分区 `-` ⇒ 双消费者；`SIL 旧轮警示` ⇒ 启动顺序（先仿真后车端）。
+
+### 六、文档同步
+
+三册升 **V2.40**（基线 V0.2.10）：
+
+- `README.md`：版本头；§15.9 新增「V0.2.10 元数据回退（无会话期借消费者既有连接）」告警块；单测数 156→162。
+- `User_Manual.md`：版本头；§11.4 新增第 0h 行（重建后仍每轮元数据失败 + 可见轮次冻结 = 新建连接层挂起，V0.2.10 回退接管）；§11.5 判读表新增 `SIL 元数据回退已启用` / `SIL AdminClient 已恢复` 行。
+- `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（V0.2.9 重建后仍冻结 = 新建 admin 连接层挂起，V0.2.10 回退 + 连接层取证）。

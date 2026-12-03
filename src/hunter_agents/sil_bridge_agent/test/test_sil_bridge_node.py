@@ -1602,6 +1602,112 @@ def test_retired_admin_dropped_in_daemon_thread() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 元数据回退（V0.2.10）
+# ---------------------------------------------------------------------------
+# 2026-12-03 现场（第三轮）：V0.2.9 重建按期触发，但**新句柄**的 list_topics 仍每轮
+# 超时、可见 12 轮冻结——挂的是「新建 admin 连接」这一层，而消费者既有连接（group
+# 心跳保活）整场收发正常。下面几条锁住：无会话期回退必须借既有连接、会话期绝不借、
+# 降级态跳过 admin 并按节拍重试、空视图不得改订阅。
+def test_metadata_fallback_via_consumer_when_admin_hung(caplog) -> None:
+    """admin 挂死且无会话：回退借消费者既有连接拿到视图，并进入降级态。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("新建连接挂起")
+    agent.admin_client = hung
+    agent.sensor_consumer.topics = {OLD_ROUND: None, NEW_ROUND: None}
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        visible = agent._metadata_topics()
+    assert set(visible or []) == {OLD_ROUND, NEW_ROUND}
+    assert agent._admin_degraded is True
+    assert hung.calls == 1                      # 回退接管后不再每轮挂探针
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 元数据回退已启用" in text
+
+
+def test_metadata_fallback_not_used_while_session_active() -> None:
+    """会话期绝不借消费者句柄（阻塞 poll 会触发断流误判），保留 V0.2.9 重建路径。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    _boot(agent)
+
+    class _NoBorrow(FakeConsumer):
+        def list_topics(self, timeout=None):
+            raise AssertionError("会话期不得借消费者句柄查元数据")
+
+    agent.sensor_consumer = _NoBorrow()
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("挂起")
+    agent.admin_client = hung
+    assert agent._metadata_topics() is None
+    assert agent._admin_degraded is False
+
+
+def test_degraded_skips_admin_until_retry_round() -> None:
+    """降级态跳过 admin（不再每轮挂探针/重建），按节拍重试；成功即解除降级。"""
+    agent = _agent(admin_degraded_retry_rounds=3)
+    assert agent.init_kafka() is True
+    agent.running = False
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("挂起")
+    agent.admin_client = hung
+    agent.sensor_consumer.topics = {OLD_ROUND: None}
+    assert agent._metadata_topics() == [OLD_ROUND]      # 首轮失败→回退接管
+    recovered = FakeAdminClient()
+    recovered.topics = {OLD_ROUND: None, NEW_ROUND: None}
+    agent.admin_client = recovered
+    for _ in range(2):                                  # 节拍 1/2：跳过 admin
+        assert agent._metadata_topics() == [OLD_ROUND]
+    assert recovered.calls == 0
+    assert agent._metadata_topics() == [OLD_ROUND, NEW_ROUND]   # 节拍 3：重试
+    assert recovered.calls == 1
+    assert agent._admin_degraded is False
+
+
+def test_degraded_retry_failure_stays_degraded() -> None:
+    """重试仍失败：留在降级态继续走回退，不得把收敛一起丢掉。"""
+    agent = _agent(admin_degraded_retry_rounds=1)
+    assert agent.init_kafka() is True
+    agent.running = False
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("挂起")
+    agent.admin_client = hung
+    agent.sensor_consumer.topics = {OLD_ROUND: None}
+    assert agent._metadata_topics() == [OLD_ROUND]
+    assert agent._metadata_topics() == [OLD_ROUND]      # 重试 admin 失败→再回退
+    assert hung.calls == 2
+    assert agent._admin_degraded is True
+
+
+def test_metadata_fallback_disabled_by_config() -> None:
+    """metadata_fallback_timeout_s<=0 关闭回退（只报查询失败，不借消费者）。"""
+    agent = _agent(metadata_fallback_timeout_s=0)
+    assert agent.init_kafka() is True
+    agent.running = False
+    hung = FakeAdminClient()
+    hung.raise_on_list = TimeoutError("挂起")
+    agent.admin_client = hung
+    agent.sensor_consumer.topics = {NEW_ROUND: None}
+    assert agent._metadata_topics() is None
+    assert agent._admin_degraded is False
+
+
+def test_fallback_empty_view_keeps_current_subscription() -> None:
+    """既有连接也看不见任何主题＝无证据：保持现状，不得清空可见列表/改订阅。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    agent._subscribe_topic(TOPIC)
+    agent._visible_sensor_topics = [TOPIC]
+    agent.admin_client.raise_on_list = RuntimeError("挂起")
+    assert agent._discover_sensor_topic() == TOPIC
+    assert agent._visible_sensor_topics == [TOPIC]
+    assert agent._admin_degraded is False
+
+
+# ---------------------------------------------------------------------------
 # 生命周期
 # ---------------------------------------------------------------------------
 def test_shutdown_flushes_zero_and_closes_idempotently() -> None:

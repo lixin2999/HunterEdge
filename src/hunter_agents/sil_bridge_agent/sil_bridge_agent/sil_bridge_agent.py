@@ -195,6 +195,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # 连接（挂死的 librdkafka 句柄不会自己恢复，复用会让可见轮次冻结、换轮次能力
     # 丢失）。<=0 关闭重建。admin 自身 socket/metadata 超时收紧内置于代码（3s）。
     "admin_rebuild_after_failures": 3,
+    # V0.2.10：元数据回退——admin 查询失败且**无会话**时改借传感器消费者的既有
+    # 连接查元数据（group 心跳保活的那条连接；现场证明新建 admin 连接挂起时既有
+    # 连接仍收发正常）。<=0 关闭回退。会话期不借（会阻塞 poll 触发断流误判）。
+    "metadata_fallback_timeout_s": 2.0,
+    # 回退降级态下每这么多个巡检轮次重试一次 AdminClient（成功即切回 admin 并
+    # 解除降级）：既不永久放弃 admin，也不每轮重建/挂探针。
+    "admin_degraded_retry_rounds": 12,
     # 发现线程心跳：不产出时现场无法区分「没变化」与「线程已死」（V0.2.6 教训）。
     "discovery_heartbeat_s": 60.0,
     "silence_warn_interval_s": 30.0,
@@ -298,6 +305,9 @@ class SilBridgeAgent:
         # （现场：可见 11 轮一直不变）。连续失败达阈值重建新连接，旧句柄 daemon 退役。
         self._meta_fail_streak = 0
         self._admin_base_conf: Optional[Dict[str, Any]] = None
+        # V0.2.10：admin 不可用期间的降级态（回退走消费者既有连接）与重试节拍
+        self._admin_degraded = False
+        self._degraded_rounds = 0
 
         # ── 巡检可观测性（V0.2.8）──
         # V0.2.7 的心跳由巡检线程自己在循环体末尾打，于是它**只能证明「输出过」**：
@@ -638,7 +648,16 @@ class SilBridgeAgent:
 
         V0.2.8：查询走 :meth:`_list_topics_with_deadline`，卡死只丢一轮巡检，不再
         把巡检线程（以及心跳/自检/换轮次能力）一起带走。
+
+        V0.2.10：admin 失败且无会话时走 :meth:`_metadata_fallback`（消费者既有
+        连接）；降级态下跳过 admin、每 ``admin_degraded_retry_rounds`` 轮重试一次。
         """
+        if self._admin_degraded:
+            self._degraded_rounds += 1
+            retry_every = int(self.config.get("admin_degraded_retry_rounds", 12))
+            if retry_every <= 0 or self._degraded_rounds < retry_every:
+                return self._metadata_fallback()
+            self._degraded_rounds = 0      # 本轮重试 admin；成败都重新计节拍
         client = self.admin_client or self.sensor_consumer
         if client is None:
             return None
@@ -648,9 +667,48 @@ class SilBridgeAgent:
         except Exception as exc:  # noqa: BLE001  元数据查不到不等于消费失败
             logger.warning("SIL 元数据查询失败（%s），保持当前订阅", exc)
             self._note_metadata_failure()
-            return None
+            return self._metadata_fallback()
         self._meta_fail_streak = 0
+        if self._admin_degraded:
+            self._admin_degraded = False
+            self._degraded_rounds = 0
+            logger.info("SIL AdminClient 已恢复：元数据查询切回 admin 连接（回退解除）")
         return list(getattr(metadata, "topics", {}) or {})
+
+    def _metadata_fallback(self) -> Optional[List[str]]:
+        """V0.2.10：admin 元数据失败后，借传感器消费者**既有连接**查元数据。
+
+        2026-12-03 现场（第三轮）：V0.2.9 重建按期触发，但**新句柄**的 list_topics
+        仍每轮超时、可见轮次冻结——挂的是「新建 admin 连接/其元数据请求」这一层，
+        不是句柄层；而消费者既有连接（group 心跳保活）与 producer 既有连接整场
+        收发正常。无会话期消费者句柄上没有实时传感器流，list_topics 占用 poll
+        至多回退超时时长也无副作用；**会话期绝不借**（阻塞 poll 会触发断流误判
+        停发 ROS 帧），那条路径保留 V0.2.9 重建自愈。
+
+        只采纳**非空**视图：既有连接也一个主题都看不见时按「无证据」处置（返回
+        None 保持现状），与查询失败同口径，不得清空可见列表/改订阅。
+        """
+        timeout = float(self.config.get("metadata_fallback_timeout_s", 2.0))
+        consumer = self.sensor_consumer
+        if timeout <= 0.0 or consumer is None or self.session.active:
+            return None
+        try:
+            metadata = self._list_topics_with_deadline(consumer, timeout)
+        except Exception as exc:  # noqa: BLE001  回退也失败＝两条路都不可用
+            logger.warning("SIL 元数据回退亦失败（%s）：admin 与消费者既有连接均不可用", exc)
+            return None
+        topics = list(getattr(metadata, "topics", {}) or {})
+        if not topics:
+            return None
+        if not self._admin_degraded:
+            self._admin_degraded = True
+            self._degraded_rounds = 0
+            self._meta_fail_streak = 0   # 回退已接管收敛，停止无会话期的重建风暴
+            logger.warning(
+                "SIL 元数据回退已启用：AdminClient 不可用，改借传感器消费者既有连接查询"
+                "（仅无会话期；每 %d 轮巡检重试 admin）",
+                int(self.config.get("admin_degraded_retry_rounds", 12)))
+        return topics
 
     def _note_metadata_failure(self) -> None:
         """V0.2.9：连续失败达阈值重建 AdminClient。
@@ -815,7 +873,8 @@ class SilBridgeAgent:
             if visible is None:
                 self._discovery_last_error = "元数据查询失败"
                 return self._sensor_topic
-            self._discovery_last_error = ""
+            self._discovery_last_error = (
+                "元数据回退（消费者既有连接）" if self._admin_degraded else "")
             candidates = sensor_topic_candidates(visible)
             self._visible_sensor_topics = candidates
             latest = latest_sensor_topic(candidates)
