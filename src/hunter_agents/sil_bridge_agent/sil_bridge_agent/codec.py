@@ -51,9 +51,10 @@ import base64
 import binascii
 import json
 import math
+import re
 import struct
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # ─── 上行流名（与仿真端 EdgeLinkRuntime 一致）───────────────────────────────
 STREAM_RGB = "rgb"
@@ -198,6 +199,48 @@ def sim_id_from_topic(topic: str) -> str:
     if len(parts) >= 3 and parts[0] == "carla":
         return ".".join(parts[1:-1])
     return ""
+
+
+# ---------------------------------------------------------------------------
+# 订阅收敛：从 broker 可见的 Topic 里挑「最新一轮」（V0.2.6）
+# ---------------------------------------------------------------------------
+#: sim_id 内嵌的创建时间戳（仿真端形如 ``sim-20261203012031-c6d279b8``）。
+_SIM_ID_STAMP = re.compile(r"^sim-(\d{14})")
+
+
+def sim_id_stamp(sim_id: str) -> str:
+    """取 sim_id 里的 14 位时间戳（``YYYYMMDDHHMMSS``）；不合约定返回空串。
+
+    定宽字符串的字典序即时间序，所以**不需要**解析 datetime，也就不受车端与
+    仿真机时区差异影响（两边本地时间可差 8 h，Topic 名里的时间戳只用于比较先后）。
+    """
+    match = _SIM_ID_STAMP.match(str(sim_id or ""))
+    return match.group(1) if match else ""
+
+
+def sensor_topic_candidates(topics: Iterable[str]) -> List[str]:
+    """从可见 Topic 里筛出全部 ``carla.{sim_id}.edge_sensor``（含历史轮次）。"""
+    candidates = []
+    for topic in topics or ():
+        name = str(topic or "")
+        if name.endswith(".edge_sensor") and sim_id_from_topic(name):
+            candidates.append(name)
+    return sorted(candidates)
+
+
+def latest_sensor_topic(topics: Iterable[str]) -> str:
+    """挑出「最新一轮」的 ``carla.{sim_id}.edge_sensor``；一个都没有返回空串。
+
+    ``carla.*`` 是每轮仿真按 sim_id 新建的一次性主题，broker 上会长期堆积历史
+    轮次（实测 11 个）。宽正则 + ``earliest`` 会把历史会话整个回放（旧 boot 顶掉
+    当轮会话、旧 ``map_id`` 覆盖航点文件、历史帧积压堵住当轮数据），所以桥接必须
+    把订阅收敛到**最新**这一轮。排序键 = sim_id 时间戳（缺失时间戳的旧形态按 Topic
+    名字典序兜底，即排在带时间戳的之后）。
+    """
+    candidates = sensor_topic_candidates(topics)
+    if not candidates:
+        return ""
+    return max(candidates, key=lambda t: (sim_id_stamp(sim_id_from_topic(t)), t))
 
 
 # ---------------------------------------------------------------------------
@@ -379,6 +422,7 @@ __all__ = [
     "euler_to_quaternion", "carla_pose_to_ros_quaternion",
     "decode_envelope", "envelope_payload", "envelope_meta",
     "session_phase", "session_sim_id", "sim_id_from_topic",
+    "sim_id_stamp", "sensor_topic_candidates", "latest_sensor_topic",
     "decode_imu", "decode_ego_state", "decode_depth",
     "flip_lidar_payload", "decode_lidar_points", "decode_rgb",
     "build_control_frame",

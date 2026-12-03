@@ -5307,3 +5307,79 @@ ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger
 - `User_Manual.md`：版本头；§11.4 排查清单补一行「车端无 `session active` ⇒ 桥接晚启动/重启丢 boot 帧（已由 V0.2.5 修复，先确认不重复起停）」；§11.5 链路判读补 `control_received=0` 与 `boot_resends` 的对照。
 - `Deployment_Guide.md`：版本头与变化块；§9.4 起栈步骤补「`sil-bridge` 必须常驻、勿跑一轮起一次」；§9.7 故障表新增两行（`control_received=0` 且无 `session active` / 只有元数据刷新慢导致的迟消费）。
 
+
+## V0.2.6（Date：2026-12-03）
+
+**主题：SIL 桥接三个工作线程一创建就退出（整场静默、`control_received=0`）+ 订阅收敛到最新一轮 + 静默自检（`error_cb` / `on_assign` / `list_topics`）**
+
+### 一、现象与定性
+
+- **现象（2026-12-03 09:19:31–09:22:21 现场）**：车端日志在 `SIL Kafka 就绪：订阅 ^carla\..+\.edge_sensor$` 与 `SIL Bridge Agent 启动：… （等待仿真 session boot 帧）` 之后 190 s **只有** `vision_perception 彩色图像超时` 与 `auto_mission [建图] 非 AUTO/health=CRITICAL，暂停巡航` 交替；**没有** `SIL 会话开始`、**没有** `SIL 链路：…` 10 s 统计、**没有** `SIL 传感器注入断流`、**没有** `SIL 帧处理异常`。同一时段仿真端主题里有 2213 帧在写、`control_received: 0`、30 s 后判 `edge_control_unavailable`；而同 `kafka.properties` 的 `data_agent` 打出了 `Kafka 首次投递成功` 与 `health.ip → 192.168.122.41` ⇒ **broker 通、帧在写、车端一帧都没消费**。
+- **定性（线程启动早于 `self.running` 置位）**：`init_kafka()` 在**末尾**启动三个工作线程，而三个循环条件都是 `while self.running`；`self.running = True` 却写在 `run()` 里 `init_kafka()` **返回之后**。`Thread.start()` 会等新线程 bootstrap 起来才返回，新线程第一件事就是判 `self.running`（此刻仍为 `False`）→ **三个线程同时秒退**：消费、投递证实、看门狗循环**一次都没跑过**。于是 `consumer.poll()` 从未被调用，整场零帧；`session.py` 从未 active，`/cmd_vel` 自然毫无来源。
+- **为何三轮联调都没定位**：这三行日志是「成功启动」的形状，而所有失败路径在代码里**全部静默**——没有 `error_cb`（ACL/集群/认证错误只在它里面可见）、没有 `on_assign`（分区有没有到手无从判断）、没有 `list_topics` 自检（Topic 是否可见无从判断）。于是「ACL 缺 DESCRIBE」「同 group 第二个消费者独吞唯一分区」「桥接自己没跑」三种成因的现场日志**完全同形**，只能靠猜。
+- **次因（历史轮次回放）**：宽正则 `^carla\..+\.edge_sensor$` + V0.2.5 的 `earliest` 会把 broker 上堆积的历史轮次**整个回放**（实测同时存在 11 个 `carla.*.edge_sensor`）：旧 boot 顶掉当轮会话、旧 `map_id` 覆盖航点文件、历史积压堵住当轮数据；且新一轮换 `sim_id` 后，同进程的桥接不会自己发现。
+
+### 二、变更（`sil_bridge_agent`，纯 Python）
+
+| # | 位置 | 变更 | 解决什么 |
+|---|---|---|---|
+| 1 | `sil_bridge_agent.py::init_kafka()` | `self.running = True` 提到三个 `Thread(...).start()` **之前**；`run()` 里删掉后置位并留注释（回归点） | 线程秒退导致的**整场静默** |
+| 2 | 新增 `_consumer_conf()` | `strip_meta()` **之后**挂 `error_cb` | ACL/集群/认证错误的唯一可见通道；`error_cb` 是 callable，**不能**经 `load_conf(extra=…)`（那里会把值 `str()` 化 → `_INVALID_ARG`） |
+| 3 | 订阅调用 | `subscribe(…, on_assign=_on_sensor_assign, on_revoke=_on_sensor_revoke)` | 「是否真的拿到分区」的唯一硬证据（同组第二消费者会静默空转） |
+| 4 | 新增 `_discover_sensor_topic()` + `discovery_loop`（线程 `sil-discovery`） | 每 `topic_discovery_interval_s`（默认 5 s）`list_topics()` → 收敛到**最新一轮**的实名 Topic；看不见则保持正则 | 历史轮次回放 + 新一轮换 `sim_id` 不自知 |
+| 5 | 新增 `_diagnose_silence()` | 启动 `silence_warn_interval_s`（默认 30 s）仍无会话时按**三口径**点名，每周期一条 | 把「看不见 Topic / 可见但无分区 / 有分区无帧」从静默变成可读结论 |
+| 6 | `kafka_loop()` | 首帧到达打一条 INFO（topic/partition/offset） | 「拿到分区但无帧」与「没拿到分区」从此可分辨 |
+| 7 | `codec.py` | 新增 `sim_id_stamp()` / `sensor_topic_candidates()` / `latest_sensor_topic()` | 纯函数（无 ROS）可单测；排序键是 sim_id 内嵌 14 位时间戳，**定宽字符串字典序即时间序**，不受两侧时区差影响 |
+| 8 | `config/sil_bridge_params.yaml` | 新增 `topic_discovery_interval_s` / `topic_discovery_timeout_s` / `silence_warn_interval_s` | 现场可调，无需改代码 |
+
+三口径告警的判据（现场照此一条条排除，不要跳步）：
+
+1. `broker 未返回任何 carla.*.edge_sensor` ⇒ ① 车端主体对 `carla.*` 缺 **DESCRIBE/READ ACL**（被拒时 metadata 里根本不出现该主题，正则订阅完全静默）；② `bootstrap.servers` 指到另一个集群（同 properties 的 `data_agent` 若在正常投递即可排除）；③ 仿真端尚未创建主题。
+2. `已发现某主题但未分配到分区` ⇒ 该主题只有 **1 个分区**，同 group `hunter-sil-bridge-{vehicle_id}` 下的第二个消费者会把分区独吞、后者永久空转（`systemd` 常驻与手工 `ros2 launch` 只能留一个）。
+3. `分区已分配但未收到帧` ⇒ 偏移落在末尾（`earliest` 未生效）或仿真端未写。
+
+不变项：`auto.offset.reset=earliest`、`topic.metadata.refresh.interval.ms=5000`、`enable.auto.commit=true`、控制回传 `acks=1`、全部 topic 契约与事件/health 通道；**不新增任何 ROS 话题/服务/消息**。
+
+### 三、约束（**上线前务必读**）
+
+- **只订最新一轮**：`carla.*` 每轮新建、历史会常年堆积，桥接不再回放旧轮次（这正是本版目的）。确需复跑某个旧轮次，请在仿真端新建 `sim_id`，不要指望桥接自动回头。
+- **`error_cb` 不得写进 YAML**：它是 Python callable，写进参数文件/`extra` 会被转成字符串并让 `Consumer()` 直接报 `_INVALID_ARG`；由代码挂载。
+- **`sil-bridge` 仍须常驻**（`Restart=on-failure`），与 V0.2.5 的 `earliest` 约束同源。
+- **不要用「重启桥接」试探**：同 Topic 已提交的偏移会照常续用；确认链路是否建起来看 `SIL 分区已分配` 与 `SIL 首帧到达` 两行，而不是反复 restart。
+- **安全红线不变**：实车模式严禁启用 SIL launch / `sil-bridge.service`（双发布者抢话题可致实车误动作）；联调结束 `stop`+`disable` 并确认 `pgrep -af sil_bridge_node` 为空。
+
+### 四、验证与部署
+
+本机单测（无需 ROS/Kafka）：`cd src/hunter_agents/sil_bridge_agent && python -m pytest test -q` → **132 passed**（新增 11 例：`self.running` 置位顺序、订阅收敛到最新一轮、看不见时保持正则、三口径自检、rebalance 回调计数、`error_cb` 可见性、`sim_id_stamp`/候选筛选/最新轮次选择）。`flake8` 仅余既有 `tools/gen_sil_waypoints.py:46 F401`（非本版引入，未改动）。
+
+```bash
+# 车端（纯 Python，symlink 即生效；仍建议显式重编以刷新 install 布局）
+colcon build --symlink-install --packages-select sil_bridge_agent
+sudo cp src/hunter_agents/sil_bridge_agent/scripts/sil-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload
+
+# 联调一轮
+sudo systemctl stop hunter-edge
+ros2 launch hunter_bringup hunter_sil.launch.py
+ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger
+```
+
+### 五、验收口径（按序看这四行，缺哪行查哪段）
+
+| # | 车端日志（`journalctl -u hunter-edge` 或 launch 终端） | 含义 / 缺了怎么办 |
+|---|---|---|
+| 1 | `SIL 分区已分配：carla.{sim_id}.edge_sensor[0]` | 分区到手。**缺这行** ⇒ 看 `SIL 自检：…未分配到分区`（同组第二消费者）或 `SIL 自检：…未返回任何 carla.*`（ACL/集群） |
+| 2 | `SIL 订阅收敛：carla.{sim_id}.edge_sensor（可见 N 轮：…）` | 已收敛到最新一轮。**缺这行** ⇒ 保持正则订阅（不影响消费，但历史轮次可能回放） |
+| 3 | `SIL 首帧到达：topic=… partition=0 offset=…` | 真的有帧进来（offset 0 即 boot）。**缺这行** ⇒ 看 `SIL 自检：…分区已分配但未收到帧`（偏移/仿真端未写） |
+| 4 | `SIL 会话开始：sim_id=… scene=… map=…` 随后每 10 s 一条 `SIL 链路：…` | 闭环已建立。之后仿真端 `control_received` 应 5~10 s 内 > 0 |
+
+`SIL Kafka 客户端错误：…` 一旦出现，先按它的原文判 ACL / 认证 / 集群，不要先怀疑偏移。
+
+### 六、文档同步
+
+三册升 **V2.36**（基线 V0.2.6）：
+
+- `README.md`：版本头；§15.9 快速验证新增「V0.2.6 线程启动顺序 + 订阅收敛 + 静默自检」告警块。
+- `User_Manual.md`：版本头；§11.4 排查清单第 0 步补「**完全静默**（连 `SIL 链路` 统计行都没有）≠ 偏移问题，按四行锚点查」；§11.5 链路判读补 `SIL 分区已分配` / `SIL 首帧到达` 两行对照。
+- `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增两行（整场静默=线程秒退 / 看见主题却无分区=重复消费者）。
+

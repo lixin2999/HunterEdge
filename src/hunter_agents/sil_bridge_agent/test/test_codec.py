@@ -160,6 +160,50 @@ def test_sim_id_from_topic() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 订阅收敛：从 broker 可见主题里挑「最新一轮」（V0.2.6）
+# ---------------------------------------------------------------------------
+def test_sim_id_stamp_reads_creation_time() -> None:
+    """sim_id 里的 14 位时间戳是收敛排序的唯一依据（定宽 → 字典序即时间序）。"""
+    assert codec.sim_id_stamp("sim-20261203112128-c6d279b8") == "20261203112128"
+    # 不合约定（旧形态 / 空 / 短于 14 位）返回空串，由调用方兜底排序
+    assert codec.sim_id_stamp("SIM-001") == ""
+    assert codec.sim_id_stamp("sim-2026120311212") == ""
+    assert codec.sim_id_stamp("") == ""
+
+
+def test_sensor_topic_candidates_filters_and_sorts() -> None:
+    """只看 carla.{sim_id}.edge_sensor（控制主题/平台主题/畸形名字全部排除）。"""
+    topics = [
+        "carla.sim-20261203112128-b.edge_sensor",
+        "carla.sim-20261130090000-a.edge_sensor",
+        "carla.sim-20261203112128-b.edge_control",
+        "hunter.HUNTER-001.telemetry",
+        "carla.edge_sensor",
+    ]
+    assert codec.sensor_topic_candidates(topics) == [
+        "carla.sim-20261130090000-a.edge_sensor",
+        "carla.sim-20261203112128-b.edge_sensor",
+    ]
+    assert codec.sensor_topic_candidates([]) == []
+
+
+def test_latest_sensor_topic_picks_newest_round() -> None:
+    """宽正则 + earliest 会回放历史轮次，故必须收敛到最新一轮。"""
+    topics = [
+        "carla.sim-20261130090000-aaaaaaaa.edge_sensor",
+        "carla.sim-20261203112128-bbbbbbbb.edge_sensor",
+        "carla.sim-20261201080000-cccccccc.edge_sensor",
+    ]
+    assert codec.latest_sensor_topic(topics) == "carla.sim-20261203112128-bbbbbbbb.edge_sensor"
+    # 一个都没有 / 全不合形：返回空串，调用方保持正则订阅
+    assert codec.latest_sensor_topic(["hunter.X.health"]) == ""
+    assert codec.latest_sensor_topic([]) == ""
+    # 无时间戳的旧形态缺排序依据 → 字典序兜底，不抛异常
+    legacy = ["carla.sim-legacy-a.edge_sensor", "carla.sim-legacy-b.edge_sensor"]
+    assert codec.latest_sensor_topic(legacy) == "carla.sim-legacy-b.edge_sensor"
+
+
+# ---------------------------------------------------------------------------
 # IMU / ego_state
 # ---------------------------------------------------------------------------
 def test_decode_imu_flips_accel_and_gyro_differently() -> None:

@@ -55,7 +55,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, List, Optional, cast
 
 from .codec import (
     STREAM_DEPTH,
@@ -73,6 +73,9 @@ from .codec import (
     envelope_meta,
     envelope_payload,
     flip_lidar_payload,
+    latest_sensor_topic,
+    sensor_topic_candidates,
+    sim_id_from_topic,
 )
 from .session import SessionState, StreamRateLimiter
 
@@ -165,6 +168,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "watchdog_ms": 500,               # 传感器断流阈值，与仿真端/safety_guard 同口径
     "sensor_topic_regex": SENSOR_TOPIC_REGEX,
     "consumer_group": "hunter-sil-bridge",
+    # ── Topic 发现与静默自检（V0.2.6）──
+    # carla.* 是每轮仿真按 sim_id 新建的一次性主题，broker 上会长期堆积历史轮次。
+    # 宽正则 + earliest 会把历史会话整个回放（旧 boot 顶掉当轮会话、旧 map_id 覆盖
+    # 航点文件、历史积压堵住当轮数据），故每 interval 秒用 list_topics() 收敛到
+    # 「最新一轮」的实名订阅；同一条线程还负责把「看不见 Topic」「拿不到分区」这
+    # 两种完全静默的失败点名（它们的现场日志此前与正常启动完全同形）。
+    "topic_discovery_interval_s": 5.0,
+    "topic_discovery_timeout_s": 5.0,
+    "silence_warn_interval_s": 30.0,
     # ── ROS 话题映射（默认值取自 sensor_params.yaml，**不新增接口**）──
     "lidar_topic": "/lidar_points",
     "lidar_frame": "rslidar",
@@ -242,6 +254,16 @@ class SilBridgeAgent:
         self._send_errors = 0
         self._publish_errors = 0
         self._stale_logged = False
+
+        # ── 订阅收敛与静默自检（V0.2.6）──
+        self._sensor_topic = ""           # 已收敛到的实名 Topic（空 = 仍用正则）
+        self._visible_sensor_topics: List[str] = []
+        self._assigned_partitions = 0     # 由 on_assign / on_revoke 维护
+        self._subscribe_ts = 0.0
+        self._start_ts = time.time()
+        # 首次静默告警延迟一个周期（启动瞬间的「无会话」是正常态，不该刷 WARN）
+        self._last_silence_warn = self._start_ts
+        self._first_frame_logged = False
 
     # ------------------------------------------------------------------
     # ROS2
@@ -326,6 +348,22 @@ class SilBridgeAgent:
     # ------------------------------------------------------------------
     # Kafka
     # ------------------------------------------------------------------
+    def _consumer_conf(self, sensor_conf: Dict[str, Any]) -> Dict[str, Any]:
+        """传感器消费者配置：strip_meta 后挂 librdkafka 回调（V0.2.6）。
+
+        ``error_cb`` 是 **callable**，不能经 ``load_conf(extra=...)`` 传——那里会把
+        所有 extra 值 ``str()`` 化（为了配置项统一成字符串），可调用对象会变成
+        ``"<bound method ...>"``，confluent_kafka 直接报 ``_INVALID_ARG``。
+
+        为何必须挂：ACL 拒绝、集群不可达、SASL 认证失败这类问题**不会**让
+        ``poll()`` 抛异常，也不会中止消费循环，只是永远拿不到分区。现场表现就是
+        「一切正常，但一帧都没有」——2026-12-03 那次整场 ``control_received=0`` 里，
+        真正可看的信息只存在于这个回调。
+        """
+        conf = strip_meta(sensor_conf)
+        conf["error_cb"] = self._on_consumer_error
+        return conf
+
     def init_kafka(self) -> bool:
         """建传感器消费者（正则订阅）+ 控制生产者 + 事件生产者。
 
@@ -362,8 +400,15 @@ class SilBridgeAgent:
                     "session.timeout.ms": "15000",
                     "max.poll.interval.ms": "30000",
                 })
-            self.sensor_consumer = Consumer(strip_meta(sensor_conf))
-            self.sensor_consumer.subscribe([cfg["sensor_topic_regex"]])
+            self.sensor_consumer = Consumer(self._consumer_conf(sensor_conf))
+            # 先按正则订阅保证不退化（发现失败也能工作），紧接着由 discovery 线程
+            # 收敛到「最新一轮」的实名 Topic——见 _discover_sensor_topic()。
+            # on_assign 是「是否真的拿到分区」的唯一可观测点：同 group 的第二个消费者
+            # 会静默空转，不挂回调时两种情形在日志里完全同形。
+            self.sensor_consumer.subscribe(
+                [cfg["sensor_topic_regex"]],
+                on_assign=self._on_sensor_assign, on_revoke=self._on_sensor_revoke)
+            self._subscribe_ts = time.time()
 
             # 控制回传：acks=1（高频低延迟，与仿真端 edge_sensor 同档）
             control_conf = load_conf(
@@ -395,9 +440,20 @@ class SilBridgeAgent:
 
         logger.info("SIL Kafka 就绪：订阅 %s（正则），控制回传 carla.{sim_id}.edge_control",
                     cfg["sensor_topic_regex"])
+        # ⚠ V0.2.6：三个工作线程的循环条件都是 ``self.running``，**必须在启动线程之前**
+        #   置位。历史缺陷（≤V0.2.5）：``self.running = True`` 写在 run() 里
+        #   init_kafka() 之后，而线程正是在这里启动的 —— 线程一创建就判 False 直接
+        #   退出。现象极具误导性：进程活着、日志停在「等待仿真 session boot 帧」，
+        #   之后**没有任何**会话绑定 / 10s 统计 / 断流告警 / 消费错误，看起来像
+        #   Kafka 静默收不到帧（ACL、偏移、主题都得排查一遍却也查不出来），
+        #   实为消费循环从未跑过一次，整场 control_received=0。
+        self.running = True
         threading.Thread(target=self.kafka_loop, name="sil-sensor", daemon=True).start()
         threading.Thread(target=self.producer_loop, name="sil-producer", daemon=True).start()
         threading.Thread(target=self.watchdog_loop, name="sil-watchdog", daemon=True).start()
+        # 单独一条发现线程：list_topics() 是阻塞 IO（默认 5s 超时），放进看门狗会
+        # 把断流判定一起卡住；它同时负责静默自检与「新一轮仿真换了 sim_id」的跟踪。
+        threading.Thread(target=self.discovery_loop, name="sil-discovery", daemon=True).start()
         return True
 
     def kafka_loop(self) -> None:
@@ -418,10 +474,134 @@ class SilBridgeAgent:
             if msg.error():
                 logger.error("SIL 传感器消费错误：%s", msg.error())
                 continue
+            if not self._first_frame_logged:
+                self._first_frame_logged = True
+                logger.info("SIL 首帧到达：topic=%s partition=%s offset=%s",
+                            msg.topic(), msg.partition(), msg.offset())
             try:
                 self.on_message(msg.value(), msg.topic())
             except Exception as exc:  # noqa: BLE001  单帧异常不得中断消费
                 logger.warning("SIL 帧处理异常（topic=%s）：%s", msg.topic(), exc)
+
+    # ------------------------------------------------------------------
+    # 订阅收敛与静默自检（V0.2.6）
+    # ------------------------------------------------------------------
+    def _on_consumer_error(self, err: Any) -> None:
+        """librdkafka 全局错误回调（ACL / 集群 / 认证）。"""
+        if err is None:
+            return
+        fatal = getattr(err, "fatal", None)
+        logger.warning("SIL Kafka 客户端错误：%s（fatal=%s）",
+                       err, fatal() if callable(fatal) else "?")
+
+    def _on_sensor_assign(self, consumer: Any, partitions: Any) -> None:
+        """rebalance 回调：分区到手是「能消费」的唯一硬证据。"""
+        parts = list(partitions or ())
+        self._assigned_partitions = len(parts)
+        logger.info("SIL 分区已分配：%s", ", ".join(
+            "%s[%d]" % (p.topic, p.partition) for p in parts) or "-")
+
+    def _on_sensor_revoke(self, consumer: Any, partitions: Any) -> None:
+        """rebalance 回调：分区被收回（通常意味着同 group 出现了新消费者）。"""
+        self._assigned_partitions = 0
+        logger.debug("SIL 分区已收回：%d 个（同 group 可能有第二个消费者）",
+                     len(list(partitions or ())))
+
+    def _discover_sensor_topic(self) -> str:
+        """把订阅收敛到 broker 上「最新一轮」的 ``carla.{sim_id}.edge_sensor``。
+
+        ``carla.*`` 是每轮仿真按 sim_id 新建的一次性主题，broker 会长期堆积历史
+        轮次。宽正则 + ``earliest`` 会把历史会话整个回放（旧 boot 顶掉当轮会话、
+        旧 ``map_id`` 覆盖航点文件、历史积压堵住当轮数据），所以只要看得见 Topic
+        列表，就改成**实名订阅最新一轮**（sim_id 内嵌 14 位时间戳，字典序即时间序）。
+
+        返回当前绑定的话题；看不见/查不到返回空串。所有失败只 WARN，绝不打断消费。
+        """
+        consumer = self.sensor_consumer
+        if consumer is None:
+            return ""
+        timeout = float(self.config.get("topic_discovery_timeout_s", 5.0))
+        try:
+            metadata = consumer.list_topics(timeout=timeout)
+        except Exception as exc:  # noqa: BLE001  元数据查不到不等于消费失败
+            logger.warning("SIL 元数据查询失败（%s），继续按正则订阅等待", exc)
+            return ""
+        visible = list(getattr(metadata, "topics", {}) or {})
+        candidates = sensor_topic_candidates(visible)
+        self._visible_sensor_topics = candidates
+        latest = latest_sensor_topic(candidates)
+        if not latest or latest == self._sensor_topic:
+            return latest
+        self._sensor_topic = latest
+        self._assigned_partitions = 0
+        self._subscribe_ts = time.time()
+        try:
+            consumer.subscribe([latest], on_assign=self._on_sensor_assign,
+                               on_revoke=self._on_sensor_revoke)
+        except Exception as exc:  # noqa: BLE001
+            self._sensor_topic = ""
+            logger.warning("SIL 订阅收敛失败（%s），继续按正则订阅", exc)
+            return ""
+        logger.info(
+            "SIL 订阅收敛：%s（可见 %d 轮：%s）；宽正则 + earliest 会回放旧会话，只订最新一轮",
+            latest, len(candidates),
+            ", ".join(sim_id_from_topic(t) or t for t in candidates))
+        return latest
+
+    def _diagnose_silence(self, now: float) -> None:
+        """启动后长时间无会话的「三口径」自检（V0.2.6）。
+
+        SIL 链路静默只有三种成因，现场日志以前完全同形（都只是「没有会话」），
+        这里按可观测证据分开点名，避免在 ACL / 偏移 / 主题名之间反复猜：
+
+        1. broker 一个 ``carla.*.edge_sensor`` 都不返回 —— 车端主体缺
+           DESCRIBE/READ ACL（被拒时 metadata 里根本不出现该主题，正则订阅
+           **完全静默**），或 ``bootstrap.servers`` 指到了另一个集群；
+        2. 可见但 ``_assigned_partitions == 0`` —— 同 group 的第二个消费者
+           占住了唯一下分区的主题（systemd 常驻与手工 launch 同时活着）；
+        3. 已分配分区仍无帧 —— 偏移落在末尾（earliest 未生效）或仿真端未写。
+        """
+        interval = float(self.config.get("silence_warn_interval_s", 30.0))
+        if self.session.active or now - self._last_silence_warn < interval:
+            return
+        self._last_silence_warn = now
+        uptime = now - self._start_ts
+        if not self._visible_sensor_topics:
+            logger.warning(
+                "SIL 自检：启动 %.0fs 仍无会话，且 broker 未返回任何 carla.*.edge_sensor。"
+                "按序查：① 车端主体对 carla.* 缺 DESCRIBE/READ ACL——被拒时 metadata 不返回"
+                "该主题，正则订阅完全静默（错误只在 Kafka 客户端错误里可见）；"
+                "② bootstrap.servers 指到另一个集群（同 properties 的 data_agent 若在正常"
+                "投递即可排除）；③ 仿真端尚未创建主题。", uptime)
+            return
+        if self._assigned_partitions == 0:
+            logger.warning(
+                "SIL 自检：启动 %.0fs 仍无会话，已发现 %s 但 %.0fs 内未分配到分区。"
+                "该主题只有 1 个分区，同 group「%s-%s」下的第二个消费者会把分区独吞、"
+                "后者永久静默空转。查：pgrep -af sil_bridge；systemctl status sil-bridge"
+                "（systemd 常驻与手工 launch 只能留一个）。",
+                uptime, self._sensor_topic, now - self._subscribe_ts,
+                self.config["consumer_group"], self.vehicle_id)
+            return
+        logger.warning(
+            "SIL 自检：启动 %.0fs 仍无会话，分区已分配但未收到帧。优先查偏移是否落在末尾"
+            "（earliest 是否生效）与仿真端是否在写：Topic=%s。",
+            uptime, self._sensor_topic)
+
+    def discovery_loop(self) -> None:
+        """Topic 发现线程：首轮立即执行，之后每 ``topic_discovery_interval_s`` 巡检。
+
+        必须持续巡检而非只跑一次：新一轮仿真换了 sim_id，同进程也要能认出来
+        （否则会话一直绑定在已停写的旧 Topic 上，看起来像「控制不复位」）。
+        """
+        interval = float(self.config.get("topic_discovery_interval_s", 5.0))
+        while self.running:
+            try:
+                self._discover_sensor_topic()
+                self._diagnose_silence(time.time())
+            except Exception as exc:  # noqa: BLE001  发现失败绝不影响消费
+                logger.warning("SIL Topic 发现异常（不影响消费循环）：%s", exc)
+            time.sleep(max(1.0, interval))
 
     def producer_loop(self) -> None:
         """生产者投递证实轮询（confluent_kafka 回调只在 poll/flush 时触发）。"""
@@ -874,7 +1054,10 @@ class SilBridgeAgent:
         if not self.init_kafka():
             self.shutdown()
             raise SystemExit(1)
-        self.running = True
+        # running 已由 init_kafka() 在启动工作线程之前置位（见该方法注释），
+        # **不要把它挪回这里**：挪回来就等于线程先起、标志后置，消费/看门狗/投递
+        # 三个循环会瞬间退出（V0.2.6 回归点，test_init_kafka_sets_running_before_workers
+        # 守着它）。
         logger.info("SIL Bridge Agent 启动：vehicle_id=%s watchdog=%dms（等待仿真 session boot 帧）",
                     self.vehicle_id, self.config.get("watchdog_ms", 500))
         try:

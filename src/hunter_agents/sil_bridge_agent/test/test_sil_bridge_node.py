@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import struct
 import sys
 import tempfile
+import threading
 import time
 import types
 
@@ -249,13 +251,25 @@ class FakeProducer:
 
 
 class FakeConsumer:
+    """假消费者：``topics`` 模拟 broker 可见主题（用例按需覆盖实例属性）。"""
+
+    topics: dict = {}
+
     def __init__(self, conf=None):
         self.conf = conf or {}
         self.subscribed = []
+        self.on_assign = None
+        self.on_revoke = None
         self.closed = False
 
-    def subscribe(self, topics):
+    def subscribe(self, topics, on_assign=None, on_revoke=None, on_lost=None):
         self.subscribed = list(topics)
+        self.on_assign = on_assign
+        self.on_revoke = on_revoke
+
+    def list_topics(self, timeout=None):
+        return types.SimpleNamespace(
+            topics={name: types.SimpleNamespace(partitions={0: None}) for name in self.topics})
 
     def poll(self, timeout):
         return None
@@ -838,9 +852,143 @@ def test_init_kafka_roles_regex_and_channels() -> None:
     assert FAKES.load_conf_calls[1]["acks"] == "1"
     assert "__properties_path__" not in agent.sensor_consumer.conf
     assert agent.sensor_consumer.subscribed == [mod.SENSOR_TOPIC_REGEX]
+    # V0.2.6：error_cb 必须吊上（ACL/集群/认证类错误只在这里可见，poll 不抛）
+    assert callable(agent.sensor_consumer.conf["error_cb"])
+    assert callable(agent.sensor_consumer.on_assign)      # 分区到手才是硬证据
+    assert callable(agent.sensor_consumer.on_revoke)
     # 事件走契约通道；health 默认关闭（data_agent 独占）
     assert FAKES.make_producer_calls == [(agent.vehicle_id, "event")]
     assert agent.health_producer is None
+    # ⚠ init_kafka 会在启动工作线程前置位 running（V0.2.6），这里必须复位：
+    #   否则三个 daemon 线程会带着假消费者一直空转，污染后续用例。
+    agent.running = False
+
+
+def test_init_kafka_sets_running_before_workers() -> None:
+    """回归（V0.2.6）：``self.running`` 必须在工作线程启动**之前**置位。
+
+    历史缺陷：``self.running = True`` 写在 run() 里 init_kafka() 之后，而三个工作
+    线程正是在 init_kafka() 尾部启动的——线程一创建就判 False 并立即退出。现象是
+    进程活着、日志停在「等待仿真 session boot 帧」，之后既无会话绑定、也无 10s
+    统计/断流告警/消费错误，看起来像 Kafka 静默收不到帧（查 ACL/偏移/主题全白查），
+    实为消费循环从未跑过，整场 control_received=0。
+    """
+    agent = _agent()
+    assert agent.running is False
+    assert agent.init_kafka() is True
+    assert agent.running is True                     # 线程启动时循环条件必须已为真
+    try:
+        alive = {t.name for t in threading.enumerate()}
+        assert {"sil-sensor", "sil-producer", "sil-watchdog"} <= alive
+    finally:
+        agent.running = False                        # 让工作线程退出，避免空转
+
+
+# ---------------------------------------------------------------------------
+# 订阅收敛与静默自检（V0.2.6）
+# ---------------------------------------------------------------------------
+OLD_ROUND = "carla.sim-20261130090000-aaaaaaaa.edge_sensor"
+NEW_ROUND = "carla.sim-20261203112128-bbbbbbbb.edge_sensor"
+
+
+def test_discovery_converges_to_latest_round() -> None:
+    """broker 上堆着历史轮次时，订阅必须收敛到**最新一轮**的实名 Topic。
+
+    宽正则 + earliest 会把历史会话整个回放：旧 boot 顶掉当轮会话、旧 map_id
+    覆盖航点文件、历史积压堵住当轮数据。收敛靠 sim_id 内嵌的 14 位时间戳
+    （定宽字符串字典序 = 时间序，不受两侧时区差影响）。
+    """
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False                            # 停掉 discovery 线程自动巡检
+    consumer = agent.sensor_consumer
+    consumer.topics = {OLD_ROUND: None, NEW_ROUND: None,
+                       "carla.%s.edge_control" % SIM: None}
+    assert agent._discover_sensor_topic() == NEW_ROUND
+    assert consumer.subscribed == [NEW_ROUND]        # 从正则改为实名订阅
+    assert set(agent._visible_sensor_topics) == {OLD_ROUND, NEW_ROUND}
+    # 同一轮次不得反复订阅（每次 subscribe 都是一次 rebalance）
+    consumer.subscribed = []
+    assert agent._discover_sensor_topic() == NEW_ROUND
+    assert consumer.subscribed == []
+
+
+def test_discovery_keeps_regex_when_nothing_visible() -> None:
+    """看不见任何 carla.*.edge_sensor 时保持正则订阅——不把桥接改坏。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    consumer = agent.sensor_consumer
+    consumer.topics = {"hunter.HUNTER-001.health": None}
+    consumer.subscribed = []
+    assert agent._discover_sensor_topic() == ""
+    assert consumer.subscribed == []
+    assert agent._sensor_topic == ""
+
+
+def test_self_check_names_acl_when_no_topic_visible(caplog) -> None:
+    """启动长时间无会话且看不到任何主题 → 点名 ACL / 集群，而不是空等。"""
+    agent = _agent()
+    agent._start_ts = 0.0
+    agent._last_silence_warn = 0.0
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        agent._diagnose_silence(now=1000.0)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 自检" in text
+    assert "DESCRIBE" in text and "另一个集群" in text
+
+
+def test_self_check_flags_duplicate_consumer(caplog) -> None:
+    """可见但未分配到分区 → 同 group 第二个消费者独吞唯一分区（1 分区）。"""
+    agent = _agent()
+    agent._start_ts = 0.0
+    agent._last_silence_warn = 0.0
+    agent._sensor_topic = TOPIC
+    agent._subscribe_ts = 0.0
+    agent._visible_sensor_topics = [TOPIC]
+    agent._assigned_partitions = 0
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        agent._diagnose_silence(now=1000.0)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "未分配到分区" in text and "pgrep -af sil_bridge" in text
+
+
+def test_self_check_is_quiet_once_session_active(caplog) -> None:
+    """会话已绑定就不该再报静默（正常态不能刷 WARN）。"""
+    agent = _agent()
+    _boot(agent)
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        agent._diagnose_silence(now=time.time() + 1e6)
+    assert not [r for r in caplog.records if "SIL 自检" in r.getMessage()]
+
+
+def test_assign_and_revoke_callbacks_track_partitions() -> None:
+    """分区数只看 rebalance 回调——同组第二消费者会让它为 0。"""
+    agent = _agent()
+    part = types.SimpleNamespace(topic=TOPIC, partition=0)
+    agent._on_sensor_assign(None, [part])
+    assert agent._assigned_partitions == 1
+    agent._on_sensor_revoke(None, [part])
+    assert agent._assigned_partitions == 0
+
+
+def test_consumer_error_callback_is_visible(caplog) -> None:
+    """error_cb 必须把 librdkafka 错误打进日志（ACL 拒绝只在这里可见）。"""
+    agent = _agent()
+
+    class _Err:
+        def __str__(self):
+            return "GroupAuthorizationFailed"
+
+        def fatal(self):
+            return True
+
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        agent._on_consumer_error(_Err())
+        agent._on_consumer_error(None)               # 空错误不得报
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert text.count("SIL Kafka 客户端错误") == 1
+    assert "GroupAuthorizationFailed" in text and "fatal=True" in text
 
 
 def test_report_event_rejects_unlisted_types() -> None:
