@@ -23,6 +23,10 @@ DecisionMaking::DecisionMaking(const rclcpp::NodeOptions & options)
   declare_parameter("behavior_state_topic", "/planning/behavior_state");
   declare_parameter("remote_timeout", 2.0);    // V0.1.28：0.5→2.0，与 safety_guard/remote_agent 全链路对齐（Kafka 到车 ~2s/帧）
   declare_parameter("chassis_timeout", 0.1);   // 文档 10.5：CAN 丢失 100ms 制动
+  // V0.2.13 模式切换去抖：退出紧急模式（如 ESTOP→AUTO）需连续一致的仲裁拍数。
+  //   10Hz 下 3 拍 = 300ms。SIL 模式由 launch 传更大值（/chassis/state 由 Kafka
+  //   ego_state 流驱动，实测到车周期可逼近/超过 chassis_timeout，无迟滞会横跳）。
+  declare_parameter("mode_confirm_ticks", 3);
 }
 
 DecisionMaking::CallbackReturn
@@ -34,6 +38,9 @@ DecisionMaking::on_configure(const rclcpp_lifecycle::State &)
   behavior_state_topic_ = get_parameter("behavior_state_topic").as_string();
   remote_timeout_ = get_parameter("remote_timeout").as_double();
   chassis_timeout_ = get_parameter("chassis_timeout").as_double();
+  mode_confirm_ticks_ = static_cast<int>(get_parameter("mode_confirm_ticks").as_int());
+  pending_mode_.clear();
+  pending_ticks_ = 0;
 
   // 订阅：只订阅所需状态，不订阅 /cmd_vel
   remote_sub_ = create_subscription<hunter_msgs::msg::ChassisCommand>(
@@ -114,6 +121,17 @@ void DecisionMaking::estopCallback(const std_msgs::msg::Bool::SharedPtr msg)
   estop_ = msg->data;
 }
 
+int DecisionMaking::urgency(const std::string & mode)
+{
+  if (mode == "ESTOP") {
+    return 2;
+  }
+  if (mode == "REMOTE") {
+    return 1;
+  }
+  return 0;   // AUTO（及其它未知值按最宽松处理）
+}
+
 void DecisionMaking::arbitrate()
 {
   const rclcpp::Time now = this->now();
@@ -140,10 +158,44 @@ void DecisionMaking::arbitrate()
     new_mode = "AUTO";
   }
 
-  if (new_mode != mode_) {
-    RCLCPP_WARN(get_logger(), "模式切换：%s → %s", mode_.c_str(), new_mode.c_str());
+  // ---- V0.2.13 去抖：进入更紧急模式立即生效，退出必需连续确认 ----
+  // 背景：SIL 下 /chassis/state 由 sil_bridge 从 Kafka ego_state 流发布，
+  //   到达周期受限频与消费停顿影响（实测 135ms 级，超过 chassis_timeout=100ms），
+  //   原实现“一拍一判、无迟滞”地按 10Hz 重算 → ESTOP↔AUTO 每秒横跳 7~10 次，
+  //   auto_mission 的 mapping_paused_ 随之反复置位，日志也被刷屏淹没真因。
+  // 安全语义不变：任何条件一旦判出 ESTOP 就是**当拍生效**，只是离开 ESTOP
+  //   （以及 REMOTE→AUTO 这类交还自主驾驶）需要 mode_confirm_ticks 拍一致。
+  const std::string prev_mode = mode_;
+  if (new_mode == mode_) {
+    pending_mode_.clear();
+    pending_ticks_ = 0;
+  } else if (mode_confirm_ticks_ <= 0 || urgency(new_mode) > urgency(mode_)) {
+    // 更紧急（或显式关闭去抖）：立即切换，并丢弃待确认的宽松候选
+    mode_ = new_mode;
+    pending_mode_.clear();
+    pending_ticks_ = 0;
+  } else if (new_mode != pending_mode_) {
+    pending_mode_ = new_mode;
+    pending_ticks_ = 1;
+  } else {
+    ++pending_ticks_;
   }
-  mode_ = new_mode;
+  // 确认拍数达成就采纳（mode_confirm_ticks_=1 时等价于下一拍切换；=0 走上面的立即分支）
+  if (pending_ticks_ >= mode_confirm_ticks_ && !pending_mode_.empty()) {
+    mode_ = pending_mode_;
+    pending_mode_.clear();
+    pending_ticks_ = 0;
+  }
+
+  if (mode_ != prev_mode) {
+    // 真实切换只落一条（去抖后频率降到「物理事件」级别，不再刷屏）
+    RCLCPP_WARN(get_logger(), "模式切换：%s → %s", prev_mode.c_str(), mode_.c_str());
+  } else if (new_mode != mode_) {
+    // 未达确认拍数：限频输出候选，既能看出「正在抖」又不淹没日志
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+      "模式候选：%s → %s（已连续 %d/%d 拍，未达确认拍数不切换）",
+      mode_.c_str(), pending_mode_.c_str(), pending_ticks_, mode_confirm_ticks_);
+  }
 
   // 修正：不再组装和发布 ChassisCommand 到 /control/command
   // 而是仅输出当前 BehaviorState 供下游规划/控制模块消费执行停车或避障逻辑

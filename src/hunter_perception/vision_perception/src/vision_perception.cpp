@@ -61,6 +61,19 @@ cv::Mat imageMsgToMat(
       cv::Mat view(msg->height, msg->width, CV_16UC1, msg->data.data(), msg->step);
       return view.clone();
     }
+    // V0.2.13：真 SIL 下 sil_bridge 上行的是 CARLA 原始深度 32FC1（米制浮点），
+    //   而本节点与实车 RealSense 一致只认 16UC1（毫米）。原实现遇到 32FC1 直接返回
+    //   空 Mat → 日志只会反复刷「深度图未就绪/失效」，视觉 3D 定位全程不可用。
+    //   这里就地换算（米→毫米）：NaN 置 0（否则会饱和成 65.535m 的假障碍），
+    //   Inf 则由 convertTo 饱和到 65535 后被 max_depth（默认 10m）过滤。
+    if (msg->encoding == "32FC1") {
+      cv::Mat view(msg->height, msg->width, CV_32FC1, msg->data.data(), msg->step);
+      cv::Mat clean = view.clone();
+      cv::patchNaNs(clean, 0.0);
+      cv::Mat mm;
+      clean.convertTo(mm, CV_16UC1, 1000.0);   // convertTo 自带上限饱和
+      return mm;
+    }
     return {};
   }
 
@@ -323,7 +336,9 @@ void VisionPerception::processColorFrame(
   dets.reserve(boxes.size());
   for (const auto & box : boxes) {
     Detection3D det;
-    if (projectTo3D(box, depth, det)) {
+    if (projectTo3D(box, depth, det, static_cast<int>(msg->width),
+        static_cast<int>(msg->height)))
+    {
       dets.push_back(det);
     }
   }
@@ -341,7 +356,8 @@ void VisionPerception::processColorFrame(
 }
 
 bool VisionPerception::projectTo3D(
-  const BBox2D & box, const cv::Mat & depth, Detection3D & det)
+  const BBox2D & box, const cv::Mat & depth, Detection3D & det,
+  int color_w, int color_h)
 {
   if (depth.empty() || depth.type() != CV_16UC1 ||
     !std::isfinite(box.x1) || !std::isfinite(box.y1) ||
@@ -350,30 +366,38 @@ bool VisionPerception::projectTo3D(
     return false;
   }
 
-  // 框中心像素坐标
-  const float u = (box.x1 + box.x2) / 2.0f;
-  const float v = (box.y1 + box.y2) / 2.0f;
+  // 框中心像素坐标（**彩色图像口径**，与 fx_/fy_/cx_/cy_ 内参同一分辨率）
+  const float u_c = (box.x1 + box.x2) / 2.0f;
+  const float v_c = (box.y1 + box.y2) / 2.0f;
 
-  // 边界检查
-  if (u < 0 || u >= depth.cols || v < 0 || v >= depth.rows) {
+  // V0.2.13 深度图分辨率缩放：真 SIL 下 rgb 640×360 与 depth 1280×720 不同，
+  //   直接拿彩色像素坐标索引深度图会取到左上四分之一象限的错像素（测距系统性偏小）。
+  //   同分辨率时 sx=sy=1.0，实车路径零变化。
+  const double sx = (color_w > 0) ? static_cast<double>(depth.cols) / color_w : 1.0;
+  const double sy = (color_h > 0) ? static_cast<double>(depth.rows) / color_h : 1.0;
+  const float u_d = static_cast<float>(u_c * sx);
+  const float v_d = static_cast<float>(v_c * sy);
+
+  // 边界检查（按深度图尺寸）
+  if (u_d < 0 || u_d >= depth.cols || v_d < 0 || v_d >= depth.rows) {
     return false;
   }
 
   // 取深度（mm → m），16UC1
   const float d = static_cast<float>(depth.at<uint16_t>(
-    static_cast<int>(v), static_cast<int>(u))) / 1000.0f;
+    static_cast<int>(v_d), static_cast<int>(u_d))) / 1000.0f;
 
   // 深度失效（超出有效范围）
   if (d < min_depth_ || d > max_depth_) {
     return false;
   }
 
-  // 2D→3D 投影（针孔模型，光学坐标系：X右/Y下/Z前）
-  det.x = static_cast<float>((u - cx_) * d / fx_);
-  det.y = static_cast<float>((v - cy_) * d / fy_);
+  // 2D→3D 投影（针孔模型，光学坐标系：X右/Y下/Z前）——内参与像素坐标同为彩色口径
+  det.x = static_cast<float>((u_c - cx_) * d / fx_);
+  det.y = static_cast<float>((v_c - cy_) * d / fy_);
   det.z = d;
 
-  // 尺寸近似（基于框像素尺寸 + 深度）
+  // 尺寸近似（基于框像素尺寸 + 深度；框尺寸也是彩色像素，与内参同口径）
   const float w_pix = box.x2 - box.x1;
   const float h_pix = box.y2 - box.y1;
   det.width = static_cast<float>(w_pix * d / fx_);

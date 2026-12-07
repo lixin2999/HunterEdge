@@ -199,8 +199,19 @@ def generate_launch_description():
                            condition=IfCondition(use_perception))
 
     # ---- 5. 决策仲裁（输出 AUTO 是 cruise 的前置门控）----
+    # V0.2.13：SIL 专用口径。实车 /chassis/state 是 100Hz CAN 反馈，100ms 断流制动语义
+    #   成立；但 SIL 下它由 sil_bridge 从 Kafka ego_state 流发布（限频 20Hz，实测到车
+    #   周期 135ms 级，叠加消费停顿可达 500ms+），沿用 0.1s 会让仲裁在 ESTOP↔AUTO 间
+    #   每秒横跳 7~10 次（2026-12-07 现场 28s 内约 200 次）。故：
+    #   chassis_timeout 放宽到 0.5s（与 sil_bridge watchdog_ms / safety_guard 同口径），
+    #   mode_confirm_ticks 提到 5 拍（500ms）——进 ESTOP 仍是当拍生效，只钝化退出。
+    #   两个值都以字面量传入（经 _isolated 传 LaunchConfiguration 会在空作用域报错）。
     decision_making = _isolated(
-        pkg_src('decision_making', 'launch', 'decision_making.launch.py'))
+        pkg_src('decision_making', 'launch', 'decision_making.launch.py'),
+        launch_arguments={
+            'chassis_timeout': '0.5',
+            'mode_confirm_ticks': '5',
+        })
 
     # ---- 6. auto_mission（mapping cruise，/cmd_vel 唯一所有者）----
     # 参数与 hunter_autonomous_nav.launch.py 的 _mapping_nodes 逐项对齐，
@@ -220,6 +231,10 @@ def generate_launch_description():
             {'mapping_remote_timeout': 2.0},
             {'mapping_wheelbase': 0.46},
             {'mapping_remote_max_vel': 2.0},
+            # V0.2.13：未启动巡航时也按 5Hz 发零速 /cmd_vel，让仿真端
+            #   EDGE_LINK_FIRST_CONTROL_TIMEOUT_S（默认 30s）不再依赖「人工及时调服务」；
+            #   实车该参数默认 0.0（不发），本行仅 SIL 生效。
+            {'mapping_idle_cmd_hz': 5.0},
             {'use_sim_time': False},   # SIL 不变量：固定墙钟，无 /clock 发布者
         ],
     )

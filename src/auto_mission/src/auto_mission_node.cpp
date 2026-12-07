@@ -318,6 +318,9 @@ void AutoMissionNode::declareParameters()
   declare_parameter("cruise_min_turn_radius", 1.9);
   declare_parameter("cruise_cmd_rate", 20.0);
   declare_parameter("cruise_odom_timeout", 1.0);
+  // V0.2.13 SIL 首帧控制兜底：mapping 模式下未启动巡航时也按该频率发零速 /cmd_vel，
+  //   <=0 = 关闭（实车默认，保持「非巡航态静默」语义）。SIL 由 launch 置 5.0。
+  declare_parameter("mapping_idle_cmd_hz", 0.0);
 
   // ---- V0.1.29 建图模式遥控执行桥（/remote/command → /cmd_vel）----
   // 建图模式下 safety_guard 未启动（其遥控桥在 nav 模式），本节点作为 /cmd_vel 唯一
@@ -394,6 +397,7 @@ void AutoMissionNode::declareParameters()
   cruise_min_turn_radius_ = get_parameter("cruise_min_turn_radius").as_double();
   cruise_cmd_rate_        = get_parameter("cruise_cmd_rate").as_double();
   cruise_odom_timeout_    = get_parameter("cruise_odom_timeout").as_double();
+  mapping_idle_cmd_hz_    = get_parameter("mapping_idle_cmd_hz").as_double();
   enable_mapping_remote_bridge_ = get_parameter("enable_mapping_remote_bridge").as_bool();
   remote_cmd_topic_       = get_parameter("remote_cmd_topic").as_string();
   mapping_remote_timeout_ = get_parameter("mapping_remote_timeout").as_double();
@@ -720,6 +724,28 @@ void AutoMissionNode::cruiseControlStep()
     if (cruise_cmd_published_) {
       publishCruiseCmd(0.0, 0.0);
       cruise_cmd_published_ = false;
+      return;
+    }
+    // ---- V0.2.13 SIL 首帧控制兜底 ----
+    //   实车靠 safety_guard 守着 /cmd_vel 超时停车，非巡航态静默是对的；但真 SIL 下
+    //   仿真端要求「会话建立后 EDGE_LINK_FIRST_CONTROL_TIMEOUT_S（默认 30s）内收到至少
+    //   一帧车端 /cmd_vel」，否则直接判实例 failed 并停写主题 —— 随后车端整场丢会话
+    //   （2026-12-07 现场：会话仅活 28s 即被平台判 edge_control_unavailable）。
+    //   打开本参数后，待命态也低频发零速，把「首帧控制」从人工调用巡航的时机中解耦。
+    if (mapping_idle_cmd_hz_ > 0.0 && mission_mode_ == "mapping" &&
+      state_ == MissionState::MAPPING)
+    {
+      const rclcpp::Time now = this->now();
+      const double idle_age = (last_idle_cmd_.seconds() <= 0.0) ?
+        1e9 : (now - last_idle_cmd_).seconds();
+      if (idle_age >= 1.0 / mapping_idle_cmd_hz_) {
+        geometry_msgs::msg::Twist idle;   // 全零：不动车，仅为链路保活
+        cmd_vel_pub_->publish(idle);
+        last_idle_cmd_ = now;
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000,
+          "[待命心跳] 未启动巡航，已按 %.1fHz 发送零速 /cmd_vel（SIL 首帧控制保活）",
+          mapping_idle_cmd_hz_);
+      }
     }
     return;
   }

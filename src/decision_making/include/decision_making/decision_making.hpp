@@ -40,11 +40,16 @@ private:
   // 模式仲裁（定时器，10Hz）
   void arbitrate();
 
+  // 模式紧急度序（V0.2.13）：ESTOP=2 > REMOTE=1 > AUTO=0。
+  // 只用于判断「本次切换是否更紧急」——更紧急立即生效，更宽松才去抖。
+  static int urgency(const std::string & mode);
+
   // 参数
   std::string remote_topic_, chassis_topic_, estop_topic_;
   std::string behavior_state_topic_;
   double remote_timeout_;         // 远程指令超时
   double chassis_timeout_;        // 底盘通信超时
+  int mode_confirm_ticks_;        // 退出紧急模式需连续一致的仲裁拍数（0=不去抖）
 
   // 订阅
   rclcpp::Subscription<hunter_msgs::msg::ChassisCommand>::SharedPtr remote_sub_;
@@ -67,6 +72,10 @@ private:
   bool chassis_received_;
   rclcpp::Time remote_stamp_;
   rclcpp::Time chassis_stamp_;
+
+  // 去抖候选（V0.2.13）：pending_mode_ 连续 mode_confirm_ticks_ 拍等于仲裁结果才采纳
+  std::string pending_mode_;
+  int pending_ticks_{0};
 };
 
 }  // namespace decision_making

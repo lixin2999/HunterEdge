@@ -19,6 +19,14 @@ decision_making:
     remote_timeout: 2.0       # 远程指令失效判定（原 500ms，现与执行链对齐）
     chassis_timeout: 0.1      # 文档 10.5：CAN 丢失 100ms 制动（触发 ESTOP）
 
+    # V0.2.13 模式切换去抖（安全语义：进 ESTOP 永不延迟，只对「退出紧急模式」生效）
+    #   背景：SIL 下 /chassis/state 由 sil_bridge 从 Kafka ego_state 流发布，到达周期
+    #   可达 135ms 级（> chassis_timeout=100ms），原“一拍一判无迟滞”按 10Hz 重算 →
+    #   ESTOP↔AUTO 每秒横跳 7~10 次，auto_mission 巡航被反复 pause、日志淹没真因。
+    #   10Hz 仲裁下 3 拍 = 300ms；0 = 关闭去抖（退回旧的逐拍切换）。
+    #   SIL 由 hunter_sil.launch.py 覆盖为更大的确认拍数（见该文件「决策仲裁」节）。
+    mode_confirm_ticks: 3
+
     # 限幅
     max_velocity: 2.0         # 文档 10.5：限速 2.0 m/s
     max_steering: 0.4         # 文档 4.3：转向 ±0.4 rad

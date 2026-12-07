@@ -53,7 +53,12 @@ private:
     const sensor_msgs::msg::Image::SharedPtr msg, const rclcpp::Time & now);
 
   // 2D→3D 投影（文档 5.2.1：相机内参 + 深度图）
-  bool projectTo3D(const BBox2D & box, const cv::Mat & depth, Detection3D & det);
+  // V0.2.13：color_w/color_h 为彩色图分辨率——检测框坐标是彩色口径，而深度图分辨率
+  //   可能与之不同（真 SIL 下 CARLA 上行 rgb 640×360 / depth 1280×720），必须换算
+  //   才能取到正确像素；两者一致时缩放因子恒为 1.0，实车行为不变。
+  bool projectTo3D(
+    const BBox2D & box, const cv::Mat & depth, Detection3D & det,
+    int color_w, int color_h);
   void publishObjects(
     const std::vector<Detection3D> & dets, const rclcpp::Time & stamp);
   // 构建可行驶区域（文档 5.2.1 输出 /perception/freespace）

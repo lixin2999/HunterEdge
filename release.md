@@ -5799,3 +5799,68 @@ V0.2.11 退役锚点清单继续有效（出现 ⇒ 旧版仍在跑）。新失�
 - `README.md`：版本头；§15.9 新增「V0.2.12 换轮订阅归位消费线程」告警块（V0.2.11 块尾以五次跟进闭环）；单测数 156→159。
 - `User_Manual.md`：版本头；§11.4 新增第 0j 行（换轮排队→收敛成对锚点 + 线程契约）；§11.5 新增 `SIL 换轮已排队` 判读行。
 - `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（V0.2.12 cimpl 串行化锁定性 + 新失败签名），V0.2.11 行尾以五次跟进闭环。
+---
+
+## V0.2.13（Date：2026-12-07）
+
+**主题：真 SIL 四路收口——首帧控制从人工时机解耦、模式仲裁去抖、SIL 口径参数分离、深度链路打通**
+
+### 一、现象与定性（2026-12-07 16:14:39–16:17:34 现场）
+
+- **现象**：车端 16:14:39 起栈，收敛到 2 分钟前停写的旧轮 `sim-…074044-f611875e` 空等 100s；16:16:31.70 巡检换轮到当轮 `sim-…081620`、首帧 `offset=0`、会话开始（Town06）。此后 28s 内 `decision_making` 以 10Hz 在 `ESTOP↔AUTO` 间横跳约 200 次。16:17:00 仿真端判 `edge_control_unavailable：会话已建立 30.0s 内未收到车辆任何 /cmd_vel`（`EDGE_LINK_FIRST_CONTROL_TIMEOUT_S`），实例 failed 并停写 `carla.*.edge_sensor`；车端从此「无会话」，感知全线超时。
+- **定性 1（致命项，作用于操作而非算法）**：30s 窗口内 `/cmd_vel` **零帧**。`auto_mission` 上电自启=否（日志「等待 /auto_mission/arm」），现场未调用 `start_mapping_cruise`；而 `cruiseControlStep()` 在 `!cruise_active_` 时是**静默**的（只有「曾发过指令」才补一帧零速），故 `/cmd_vel` 一帧不产。**「被 ESTOP 卡住」不等于失败，「没调服务」才是失败**——巡航一旦激活，即使 `mapping_paused_` 也会每拍发零速 `/cmd_vel`，平台就不会判超时。
+- **定性 2（次生缺陷，代码）**：`chassis_timeout=0.1s` 是按实车 100Hz CAN 反馈定的。SIL 下 `/chassis/state` 由 `sil_bridge` 从 `ego_state` 流发布（限频 20Hz，实测交付 74 帧/10s ≈ **7.4Hz，周期 135ms > 100ms**，叠加消费停顿可达 500ms+：同步日志两次 `注入断流 age=553.8/589.3ms`），而仲裁**每 100ms 一拍重算且无迟滞** → 一帧到就 AUTO、一超时就 ESTOP，无限横跳；`auto_mission` 的 `mapping_paused_` 随之反复置位，真因被日志淹死。V0.1.28 已对 `remote_timeout` 做过同类修正（0.5→2.0），`chassis_timeout` 这条一直没跟上。
+- **定性 3（深度链路三层断点）**：视觉日志持续刷「深度图未就绪/失效，跳过本帧」。逐层拆开：①仿真端 `EdgeLink` 记录上限 1 MiB（`EDGE_LINK_MAX_RECORD_BYTES`/broker `message.max.bytes`），而 depth 为 32FC1 1280×720，序列化后 **4.9 MB** → 该流 100% 丢弃；②即使到达，`sil_bridge` 发的是 `32FC1`，而 `vision_perception` 与实车 RealSense 一致只接受 `16UC1`（毫米）→ 被判「深度图转换失败」；③检测框中心像素是**彩色口径**（640×360），直接拿去索引 1280×720 深度图会取到左上 1/4 象限的错像素，测距系统性偏小。三条叠加，SIL 下视觉 3D 定位从未真正工作过。
+
+### 二、变更
+
+| 文件 | 变更 |
+| --- | --- |
+| `hunter_bringup/scripts/hunter_sil_up.sh`（新增） | 真 SIL 编排四步：⓪ 等当轮 `carla.*.edge_sensor` 出现→① 起栈→② tail 日志认「SIL 会话开始」锚点→③ **自动**调 `start_mapping_cruise`（失败重试可配）→④ `ros2 topic hz /cmd_vel` 验收，把仿真端 30s 首帧控制窗口从「人工时机」中彻底解耦；`--no-arm/--no-verify/--no-wait-round/--log/--boot-timeout/--round-timeout/--arm-retries` 可调 |
+| `hunter_bringup/scripts/hunter_sil_round_wait.py`（新增） | ⓪ 闸门的探针：复用 `hunter_kafka.config.load_conf` 装配凭据，**只** `list_topics` 查 `carla.*.edge_sensor`（不建会话、不读偏移、不消费，故不会回放历史轮）；出口码 `0` 已可见 / `3` 超时（仿真未起、ACL 不可见、集群指错）/ `2` 环境不具备→调用方降级跳过；`--max-age` 对「最新轮 sim_id 时间戳过老（默认 >900s）」**只告警不失败**，最终判断留给人 |
+| `auto_mission_node.cpp/.hpp` | 新增参数 `mapping_idle_cmd_hz`（默认 **0.0 = 关闭**，实车零影响）：mapping 待命态（`!cruise_active_`）按该频率发零速 `/cmd_vel`，与「刚结束巡航补一帧零速」互斥（同拍不双发） |
+| `decision_making.cpp/.hpp` | 新增参数 `mode_confirm_ticks`（默认 3，10Hz 下 300ms）：**进更紧急模式立即生效，退出必需连续 N 拍一致**（紧急度 ESTOP 2 > REMOTE 1 > AUTO 0）；未达确认拍数时限频打「模式候选」；真实切换只落一条 WARN |
+| `decision_making/launch/decision_making.launch.py` | `chassis_timeout` / `remote_timeout` / `mode_confirm_ticks` 开放为 launch 参数（默认值与 yaml 一致），用 `ParameterValue` 显式声明类型（直传 LaunchConfiguration 字符串会被 ROS 判类型不符） |
+| `hunter_bringup/launch/hunter_sil.launch.py` | SIL 口径覆盖（字面量传入，避开 `_isolated` 空作用域坑）：`chassis_timeout 0.5`（与 `watchdog_ms`/`safety_guard` 同口径）、`mode_confirm_ticks 5`、`mapping_idle_cmd_hz 5.0` |
+| `vision_perception.cpp/.hpp` | ①`imageMsgToMat` 增 `32FC1→16UC1(mm)` 换算（`patchNaNs` 置 0；Inf 经 `convertTo` 饱和到 65535mm 后由 `max_depth` 默认 10m 过滤，不会成假障碍）；②`projectTo3D` 增 `color_w/color_h` 入参，框中心由**彩色口径**换算到**深度像素**采样（同分辨率时 sx=sy=1.0，实车零变化） |
+
+### 三、约束
+
+1. **安全语义不动**：`mode_confirm_ticks` 只钝化「退出紧急模式」；任何判出 ESTOP 的条件（`estop_`/`chassis_fault`/`chassis_stale`）仍是**当拍生效**，不存在延迟停车。实车默认 3 拍（300ms），且 `chassis_timeout` 实车基线仍为 0.1s——放宽只发生在 SIL 的 launch 覆盖里。
+2. **`mapping_idle_cmd_hz` 默认 0**：实车不改变「非巡航态静默」语义，避免与 `safety_guard` 的 `/cmd_vel` 超时停车语义重复表达；只有 SIL launch 置 5.0。
+3. `/cmd_vel` 唯一所有者不变：零速心跳仍由 `auto_mission` 发（mapping 模式），未引入第二个发布者。
+4. 深度格式仍以 `32FC1` 上行传输（不跨仓改协议）；车端在感知侧完成 `32FC1→16UC1` 换算。传输上限的处置口径定为 **8 MiB**（1 MiB → 8 MiB，恰覆盖 4.9 MB 的 1280×720 32FC1 记录）：仿真端 `.env` 加 `EDGE_LINK_MAX_RECORD_BYTES=8388608`（该值同时决定 kafka-python 的 `max_request_size`，仿真侧只此一处）+ broker 抬 `message.max.bytes=8388608`（多副本时 `replica.fetch.max.bytes` 同步）。**两处必须同步**：只抬 broker 仿真侧仍按 1 MiB 丢弃、只抬仿真侧则被 broker 异步拒收。`carla.*` 每轮新建，新主题自动继承 broker 默认值，无需逐主题改；车端无需改动（librdkafka `fetch.max.bytes` 默认 50 MB，会自动放大单条消息）。
+5. `hunter_sil_up.sh` 与 `hunter_sil_round_wait.py` 必须 **LF** 行尾（`.gitattributes` 已覆盖 `*.sh` 与 `**/scripts/*.py`）；两者均不新增任何 ROS 话题/服务/消息，前者只识别日志锚点 + 调既有服务，后者只查 broker 元数据。
+6. ⓪ 闸门的 `--max-age` 按**本机本地时区**解析主题名里的 14 位 sim_id 时间戳，只用于告警；车端与仿真机时区不一致时会出现误告警，但不影响起栈判定。
+
+### 四、验证与部署
+
+- `pytest src/hunter_agents/sil_bridge_agent/test -q`（本版未改桥接，作回归基线；在 Jetson 的 ROS python 环境跑，Windows 开发机无 pytest）。
+- `python3 -m py_compile src/hunter_bringup/scripts/hunter_sil_round_wait.py`（已在开发机做过）+ 车端实跑一次 `⓪` 闸门，确认打印「当轮主题已在 broker 上」。
+- 车端：`colcon build --packages-select decision_making auto_mission vision_perception hunter_bringup`，然后按新编排起栈：
+  `bash src/hunter_bringup/scripts/hunter_sil_up.sh`（或安装后的 `share/hunter_bringup/scripts/`）。
+- 实车回归点：`ros2 topic hz /cmd_vel` 在未启动巡航时**仍应为 0**（`mapping_idle_cmd_hz` 默认 0）；`ros2 param get /decision_making chassis_timeout` 应为 0.1。
+- 深度传输上限（口径 8 MiB，仿真端与 broker 两侧）：
+  1. 仿真机 `HunterSim/.env` 追加 `EDGE_LINK_MAX_RECORD_BYTES=8388608` 并重启实例（`huntersim up`）；
+  2. broker 抬 `message.max.bytes=8388608`（`server.properties` 改后重启，或 `kafka-configs.sh --bootstrap-server <broker>:9093 --alter --entity-type brokers --entity-name 0 --add-config message.max.bytes=8388608`；多副本时 `replica.fetch.max.bytes` 同步）；
+  3. 验收：仿真端 `sensor_record_dropped` 停止增长、日志不再出现「EdgeLink 记录超限丢弃：stream=depth」，车端 `ros2 topic hz /camera/camera/depth/image_rect_raw` 有帧。
+- 若 broker 暂不可改，可临时压 `EDGE_LINK_DEPTH_FPS`/深度分辨率降级（640×360 仍超 1 MiB，需降到 ≈480×270 才达标，精度损失明显，仅作应急）。
+
+### 五、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | 编排脚本打印 `③ 巡航已发起（第 1 次尝试）` 且 `④ /cmd_vel 有帧：average rate …` | 首帧控制闭环成立，仿真端不会再判 30s 超时 |
+| 2 | 仿真端 `control_received > 0` 且 `SIL 链路：… 控制=N`（N 持续增长） | 车端控制真的回到了仿真 |
+| 3 | 车端 `模式切换` 行从「28s 内约 200 条」降到「个位数」；抖动时只见 `模式候选 … 未达确认拍数不切换` | 去抖生效；若仍在横跳，先看 `/chassis/state` 的频率与 age |
+| 4 | `ros2 topic hz /camera/camera/depth/image_rect_raw` 有帧 + 视觉不再刷「深度图未就绪/失效」；`ros2 topic echo /perception/vision_objects` 的 z 与地面真值同量级 | 深度链路三层断点均已打通 |
+| 5 | 仿真端 `sensor_record_dropped` 不再每 10s +1（depth 流） | 记录上限已按 8 MiB 口径对齐（仿真端 `.env` + broker 两处同步）；未对齐时第 4 条只到「解码正确」这半步 |
+
+### 六、文档同步
+
+三册升 **V2.43**（基线 V0.2.13）：
+
+- `README.md`：版本头；§15.9 补 V0.2.13 三层判读块（首帧控制 / 模式横跳 / 深度三层断点，含 8 MiB 口径与车端零改动说明）。
+- `User_Manual.md`：版本头；§11.3 增「一条命令走完三步」推荐、§11.4 新增第 0k 行（⓪ 闸门出口码判读）、§11.5 新增三行（`模式候选`、深度刷屏 + `sensor_record_dropped`、`[sil] ⓪` 脚本锚点）。
+- `Deployment_Guide.md`：版本头与变化块；§9.4 补编排脚本推荐与 SIL 口径参数（`chassis_timeout 0.5` / `5 拍` / `mapping_idle_cmd_hz 5.0`）、§9.7 新增一行故障（首帧控制超时 / 模式横跳 / 深度三层断点，含 8 MiB 两处同步命令）。
+

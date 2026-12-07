@@ -290,6 +290,7 @@ private:
   rclcpp::Time remote_stamp_{0, 0, RCL_SYSTEM_TIME};   // 最近一帧 /remote/command 到达时刻
   bool remote_received_{false};                        // 收到过至少一帧 /remote/command
   bool mapping_remote_active_{false};                  // 上一拍是否由遥控桥接管 /cmd_vel
+  rclcpp::Time last_idle_cmd_{0, 0, RCL_SYSTEM_TIME};  // 非巡航态零速心跳上次发送时刻（V0.2.13）
 
   rclcpp::Time last_perception_stamp_;   // 感知数据最后到达时间
 
@@ -479,6 +480,11 @@ private:
   double cruise_yaw_slow_deg_{45.0};     // 航向偏差超过此值降速（度）
   double cruise_min_turn_radius_{1.9};   // HUNTER-SE 最小转弯半径（m），|w| ≤ v/R
   double cruise_cmd_rate_{20.0};         // /cmd_vel 发布频率（Hz），需 > 2×(1/cmd_vel_timeout)
+  // V0.2.13 SIL 首帧控制兜底：mapping 模式下「未启动巡航」时仍以该频率发零速 /cmd_vel。
+  //   背景：HunterSim 的 EdgeLink 要求会话建立后 EDGE_LINK_FIRST_CONTROL_TIMEOUT_S
+  //   （默认 30s）内收到车端至少一帧 /cmd_vel，否则直接判实例 failed 并停写主题，
+  //   车端随后永久丢会话。实车零影响：默认 0 = 不发（保持原「非巡航态静默」语义）。
+  double mapping_idle_cmd_hz_{0.0};
   double cruise_odom_timeout_{1.0};      // /Odometry 超时（s），超时停车
 
   // ---- V0.1.29 建图模式遥控执行桥参数 ----
