@@ -15,6 +15,10 @@
   <depend>std_msgs</depend>
   <depend>hunter_msgs</depend>
 
+  <!-- launch/decision_making.launch.py 依赖；V0.2.13 起用 launch_ros 的 ParameterValue 定型 -->
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
 

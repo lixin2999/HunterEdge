@@ -5864,3 +5864,54 @@ V0.2.11 退役锚点清单继续有效（出现 ⇒ 旧版仍在跑）。新失�
 - `User_Manual.md`：版本头；§11.3 增「一条命令走完三步」推荐、§11.4 新增第 0k 行（⓪ 闸门出口码判读）、§11.5 新增三行（`模式候选`、深度刷屏 + `sensor_record_dropped`、`[sil] ⓪` 脚本锚点）。
 - `Deployment_Guide.md`：版本头与变化块；§9.4 补编排脚本推荐与 SIL 口径参数（`chassis_timeout 0.5` / `5 拍` / `mapping_idle_cmd_hz 5.0`）、§9.7 新增一行故障（首帧控制超时 / 模式横跳 / 深度三层断点，含 8 MiB 两处同步命令）。
 
+---
+
+## V0.2.14（Date：2026-12-07）
+
+**主题：SIL 单实例闸门——重复 `sil_bridge` 抢同一分区导致 300s 空转的根除（附“车不动”的吞吐定性）**
+
+### 一、现象与定性（2026-12-07 17:45–17:50 现场）
+
+- **现象**：`bash hunter_sil_up.sh` 打印 `⓪ 当轮主题已就绪`、`① 栈已起`，随后 **300s 等不到「SIL 会话开始」**；桥接自身自检已点名：`启动 299s 仍无会话，已发现 carla.sim-…094553-471fc262.edge_sensor 但 271s 内未分配到分区。该主题只有 1 个分区，同 group「hunter-sil-bridge-HUNTER-001」下的第二个消费者会把分区独吞、后者永久静默空转`。而**同一时间段仿真端面板**是健康的：`control_hz 4.41→5.1`、`control_age_ms 8.8/48`、`watchdog_tripped false`、链路 3m46s 后正常结束 ⇒ 会话确实建立了，只是被**另一个** `sil_bridge` 接走。
+- **定性 1（脚本缺陷，致命）**：上一轮失败的栈没被收尾。旧版 `hunter_sil_up.sh` 只在 `INT/TERM` 上挂 `cleanup`，② 超时走 `die` 直接退出，把 `ros2 launch` 及其 `sil_bridge` 留成孤儿；孤儿独吞分区 ⇒ 新一轮桥接永久空转 ⇒ 再超时 ⇒ 又留一个（**每跑一次多一个**）。`carla.*.edge_sensor` 是**单分区**（`edge_link._create_topics` 固定 `num_partitions=1`），同 group 的第二个消费者必然抢走分区，这是 Kafka 消费语义，不是竞态。
+- **定性 2（“车不动”＝吞吐，不是尺寸）**：`.env` 生效后（`sensor_nominal_fps.depth=3.0`、`record_limit_bytes=8388608`、`sensor_record_dropped=0`、`send_errors=0`），各流实际交付仍全线塌到约 2Hz（`depth 0.99/3`、`rgb 2.6/10`、`imu 2.04/50`、`ego_state 6.88/20`）⇒ 单条 4.9MB 的**可持续吞吐只有约 5MB/s**，`producer.send()` 每次等满 `max_block_ms=1000` ⇒ 持 `_lock` 的 `_publish_ego_state` 把编码线程与控制消费一并拖住。面板因此表现为“控制 5Hz 正常、无看门狗，但车始终零速”——因为下发的正是 auto_mission 的 5Hz 零速待命心跳（`behavior.mode=ESTOP`，ESTOP 期间不巡航）。30s 过期恰等于 `_DELIVERY_TIMEOUT_MS=30_000`。
+
+### 二、变更
+
+| 文件 | 变更 |
+| --- | --- |
+| `hunter_bringup/scripts/hunter_sil_up.sh` | 新增 **⓪a 单实例闸门**：起栈前按 `hunter_sil\.launch\.py|sil_bridge_node|sil_bridge_agent` 查残留（可执行文件是 `sil_bridge_node`、ROS 节点名是 `sil_bridge_agent`，两个都匹配才不会漏杀），有残留则 `SIGINT` → 5s → `SIGTERM` → `SIGKILL`，清不干净以退出码 **4** 结束；桥接优先 `SIGINT`（与节点/单元停止语义一致，`SIGTERM` 会丢零速补帧、仿真自车保持末速滑行）；若 `systemctl is-active sil-bridge` 则先 `systemctl stop sil-bridge`（单元 `Restart=on-failure`/`RestartSec=5`，被杀 5s 自愈重启会继续抢分区），停不下且需 root 时以 **4** 退出并给出 `sudo` 提示；新增 `--no-clean` 关闭自动清理（会改为只告警）；`trap` 改为 `cleanup EXIT`（`die` 路径也收尾）+ `exit 130`（`INT/TERM`）；② 超时分支额外打印 `pgrep` 结果、systemd 单元状态与“只应有一个”的判据 |
+
+### 三、约束
+
+1. 闸门只匹配 `hunter_sil.launch.py`、`sil_bridge_node`、`sil_bridge_agent`，以及显式停 `sil-bridge.service`；不触碰 `hunter-edge`/`hunter-can` 与其余常驻 agent（`ota`/`remote`/`vehicle_ingest`）。`hunter-edge` 整栈**不含** `sil_bridge`（只有 `hunter_sil.launch.py` 起它），所以任何既存 `sil_bridge` 都是残留。
+2. 默认清残留会打断“长跑一轮”的观察场景 ⇒ 需要保留时用 `--no-clean`，此时脚本只告警不杀。
+3. **broker 口径纠正（本场实测）**：`message.max.bytes=10485760` 且来源是 `STATIC_BROKER_CONFIG`，容器 `Up 8 weeks (healthy)` ⇒ **broker 不需要改、更不要重建**。V0.2.13 §四 里那两条命令按本编排都不成立：`--entity-name` 应为 **1**（`KAFKA_BROKER_ID` 默认 1，不是 0）、容器内应连 **`localhost:9092`**（INTERNAL SASL_PLAINTEXT，免外部 SASL_SSL/mTLS 的 Java 格式凭据）；宿主若无 CLI 要 `docker exec hunter-kafka /opt/bitnami/kafka/bin/kafka-configs.sh …`。平台 compose 一律用 `dcompose() { docker compose -f infra/deploy/docker-compose.yml --project-directory . "$@"; }`——裸 `docker compose` 会拿仓库根的**开发版**（`bitnami/kafka:3.6.2`/KRaft/PLAINTEXT）或空 `.env` 版去替换生产 broker。
+4. 深度链路仍不跨仓改协议：帧尺寸（1280×720 `32FC1` ≈ 4.9MB）是**吞吐**瓶颈的结构性来源，本版只改车端编排；降载仍用 `EDGE_LINK_DEPTH_FPS`（实测可持续吞吐 ≈5MB/s ⇒ 建议首轮取 1）。
+
+### 四、验证与部署
+
+- 车端：`colcon build --packages-select hunter_bringup`（脚本随 `install(DIRECTORY scripts)` 安装）；直接 `bash src/hunter_bringup/scripts/hunter_sil_up.sh` 亦可。
+- 残留场景自检：先留一个旧栈（或 `sudo systemctl start sil-bridge`），再跑脚本，应打印 `⓪ sil-bridge.service 已停`（若有单元）与 `⓪ 检测到上一轮残留` + PID 列表 + `⓪ 残留已清理，继续`；随后 `pgrep -af sil_bridge` 只应有一个（本次起的）。
+- 失败路径自检：故意把 `--boot-timeout` 设小（如 `--boot-timeout 5`），脚本退出后 `pgrep -af sil_bridge` 应为**空**（旧版此处必留孤儿）。
+- 降载验收：仿真端 `EDGE_LINK_DEPTH_FPS=1` 并在 `.env` 改后**重启 `huntersim up`**（`EdgeLinkSettings` 只在进程启动时读一次），再看 `/viz/api/status` 的 `edge_link`。
+- **2026-12-07 10:02 现场验证（闸门生效，本版主问题闭环）**：起栈前 `sudo pgrep -af 'sil_bridge_node|sil_bridge_agent|hunter_sil.launch.py'` 见 **4 个**残留（`10583`/`11184` 为更早几轮的孤儿桥接、`16207`/`16212` 为 17:50 那次 `die` 留下的 `ros2 launch` + 桥接），脚本打印 `⓪ 检测到上一轮残留` → `⓪ 残留已清理，继续`，随后 `② 会话已建立：sim_id=sim-20261207100206-85482b60 scene=… map=Town04 watchdog=500ms`（起栈后约 30s，且当轮主题是那一刻新生的）⇒ “300s 空转”不再复现。
+- **同轮暴露的新口径（单条 3.5MB 帧垄断单条 producer）**：`depth=1Hz` 下仿真端 41s 只发出 depth 21 / rgb 21 / lidar 61 / imu 93 / ego 113 帧——**各流按同一比例塌**（连控制回传的 `control_age_ms` 也到 25271 ms、`control_hz` 落到 0），而 `send_errors=0`、`sensor_record_dropped=0`（都是 `限频丢弃`）⇒ 不是丢帧策略、也不是记录上限，而是**一帧深度（面板 3.52MB/帧）把单条 producer 管道占满**（单 producer + 持 `_lock` 的 `_send()` + `max_block_ms=1000`），其余流量全在它后面排队过期。故“车动不起来”的最终落点是**单帧尺寸**：先把 `EDGE_LINK_DEPTH_FPS=0` 验证其它流回标称（车端零改动），要留深度必须把单帧压到 <1MB（640×360 32FC1 ≈0.92MB 或 16UC1 ≈0.46MB，属 HunterSim 侧改动）。“可持续吞吐 ≈5MB/s”只是这条管道的数量级描述，真正的判据是**单帧占用管道的时长**（3.5MB ÷ 5MB/s ≈ 0.7s/帧）。
+
+### 五、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | 起栈前 `pgrep -af sil_bridge` 为空；起栈后只有一个 | 单实例成立，分区不再被抢 |
+| 2 | `② 会话已建立：sim_id=…` 在 30s 内出现 | 桥接真的拿到分区并收到 boot 帧 |
+| 3 | 仿真端各流 `sensor_hz` 接近 `sensor_nominal_fps`、`sensor_rate_dropped` 不再疯涨 | 吞吐不堵（单条 4.9MB × 帧率 ≤ 实测 ~5MB/s） |
+| 4 | 仿真端 `control_hz` 5~10 且车端 `/cmd_vel` 非零（`behavior.mode=AUTO`） | “有控制”与“车会动”是两件事：前者只看桥接，后者还要 `mode=AUTO` + 巡航已发起 |
+
+### 六、文档同步
+
+三册升 **V2.44**（基线 V0.2.14）：
+
+- `README.md`：版本头；§15.9 补单实例/吞吐两条判读（重复 `sil_bridge` 签名、`sensor_hz` 全线塌）。
+- `User_Manual.md`：版本头；§11.5 新增 `SIL 自检：…未分配到分区` 行（含 `pgrep`/`--no-clean` 处置）并纠正深度上限那行的 broker 步骤（`entity-name 1` / `localhost:9092` / `dcompose`）。
+- `Deployment_Guide.md`：版本头与变化块；§9.7 新增“重复桥接抢分区”行、纠正 broker 抬限三步。
+

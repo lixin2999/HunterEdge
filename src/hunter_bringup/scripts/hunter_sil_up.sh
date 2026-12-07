@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.13）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.14）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -18,6 +18,7 @@
 #   bash hunter_sil_up.sh --no-arm        # 只起栈（想手动遥控建图时用）
 #   bash hunter_sil_up.sh --no-verify     # 跳过 /cmd_vel 频率验证
 #   bash hunter_sil_up.sh --no-wait-round # 跳过「等当轮主题」闸门（仿真侧确认已起时应急）
+#   bash hunter_sil_up.sh --no-clean      # 不清上一轮残留的 sil_bridge（默认会清）
 #   HUNTER_SIL_AUTO_ARM=0 bash hunter_sil_up.sh   # 等价 --no-arm
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
@@ -36,6 +37,9 @@
 # ⚠ 纪律
 #   · **先起仿真、确认当轮 carla.{sim_id}.edge_sensor 已创建，再跑本脚本**。
 #     反过来会先绑定到 broker 上"字典序最新"的旧轮（V0.2.8 起会有「旧轮警示」WARN 点名）。
+#   · **同一时刻只允许一个 sil_bridge**（V0.2.14）：carla.*.edge_sensor 只有 1 个分区，
+#     同 group 的第二个消费者会把分区独吞、后者永久静默空转。本脚本起栈前会清上一轮残留，
+#     并以 EXIT trap 收尾，失败退出也不再留孤儿进程。
 #   · 本脚本不新增任何 ROS 话题/服务/消息：只 tail 日志认锚点 + 调既有服务。
 #   · 本文件必须 LF 行尾（Windows 新建需字节级确认，否则 Linux 报 exit 127）。
 set -uo pipefail
@@ -51,12 +55,14 @@ ARM_RETRIES="${HUNTER_SIL_ARM_RETRIES:-15}"
 do_arm="${HUNTER_SIL_AUTO_ARM:-1}"
 do_verify=1
 do_wait_round=1
+do_clean=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-arm)     do_arm=0; shift ;;
     --no-verify)  do_verify=0; shift ;;
     --no-wait-round) do_wait_round=0; shift ;;
+    --no-clean)   do_clean=0; shift ;;
     --log)        LOG_FILE="${2:?--log 需要路径}"; shift 2 ;;
     --boot-timeout) BOOT_TIMEOUT="${2:?--boot-timeout 需要秒数}"; shift 2 ;;
     --round-timeout) ROUND_TIMEOUT="${2:?--round-timeout 需要秒数}"; shift 2 ;;
@@ -99,6 +105,58 @@ log "launch 日志：$LOG_FILE"
 # 这一道闸门就是现场那次 100s 空等的根除：车端比仿真先起时，桥接只能先绑到 broker 上
 # 字典序最新的**历史轮**，再等 5s 巡检自己换轮。先把「当轮主题已存在」等出来，起栈后
 # 第一轮巡检就能命中。探针只查元数据（list_topics），不建会话、不读偏移、不消费。
+# ---- ⓪a 单实例闸门（同组同分区只允许一个桥接）----
+# 现场根因（2026-12-07 第四轮）：上一轮失败的栈没被收尾，残留 sil_bridge 与本脚本起的那个
+# 同属 group「hunter-sil-bridge-<vehicle>」；carla.*.edge_sensor 只有 1 个分区 ⇒ 残留进程独占
+# 分区，本次桥接永久静默空转 ⇒ ② 等满 300s 仍无「SIL 会话开始」（桥接自身也会打「SIL 自检」
+# 点名「同 group 下的第二个消费者会把分区独吞」）。故起栈前先清残留，失败退出也由 trap 收尾。
+# 进程名有两处：可执行文件是 sil_bridge_node（setup.py 装到 lib/），ROS 节点名是
+# sil_bridge_agent（launch 追加 -r __node:=…），systemd 单元 sil-bridge.service 跑的是前者。
+# 两个都匹配，避免只按一个名字漏杀（漏一个就等于没清）。
+SIL_PAT='hunter_sil\.launch\.py|sil_bridge_node|sil_bridge_agent'
+sil_procs() { pgrep -af "$SIL_PAT" 2>/dev/null || true; }
+if [ "$do_clean" -eq 1 ]; then
+  # systemd 常驻与手工 launch 只能留一个：单元是 Restart=on-failure + RestartSec=5，
+  # 被杀后 5s 自己回来接着抢分区，所以必须先让单元停下（需要 root），而不是靠 pkill 硬抗。
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sil-bridge 2>/dev/null; then
+    warn "⓪ systemd 单元 sil-bridge 在跑（会与手工 launch 抢同一分区；该单元被杀 5s 后自愈重启）"
+    systemctl stop sil-bridge 2>/dev/null || true
+    sleep 1
+    if systemctl is-active --quiet sil-bridge 2>/dev/null; then
+      die "⓪ sil-bridge.service 仍在运行且需要 root：sudo systemctl stop sil-bridge 后再跑（或加 --no-clean 自行处理）" 4
+    fi
+    log "⓪ sil-bridge.service 已停"
+  fi
+  stale="$(sil_procs)"
+  if [ -n "$stale" ]; then
+    warn "⓪ 检测到上一轮残留（同组同分区会互相抢占，必须只留一个）："
+    printf '%s\n' "$stale" | sed 's/^/        /' >&2
+    # 桥接优先 SIGINT：单元与节点的停止语义都是「SIGINT → 补零速帧 + flush」，
+    # SIGTERM 会让 Python 直接死、零速补帧丢失（仿真自车保持末速继续滑）。
+    log "⓪ 停止残留：ros2 launch → SIGINT，桥接 → SIGINT（补零速），未退再 SIGTERM/SIGKILL"
+    pkill -INT -f 'hunter_sil\.launch\.py' 2>/dev/null || true
+    pkill -INT -f 'sil_bridge_node|sil_bridge_agent' 2>/dev/null || true
+    sleep 5
+    pkill -TERM -f 'sil_bridge_node|sil_bridge_agent' 2>/dev/null || true
+    for _ in $(seq 1 10); do
+      [ -z "$(sil_procs)" ] && break
+      sleep 0.5
+    done
+    if [ -n "$(sil_procs)" ]; then
+      pkill -KILL -f 'sil_bridge_node|sil_bridge_agent' 2>/dev/null || true
+      pkill -KILL -f 'hunter_sil\.launch\.py' 2>/dev/null || true
+      sleep 1
+    fi
+    if [ -n "$(sil_procs)" ]; then
+      printf '%s\n' "$(sil_procs)" | sed 's/^/        /' >&2
+      die "⓪ 仍有 sil_bridge 残留（上面 PID）：root 起的进程需 sudo kill 后再跑" 4
+    fi
+    log "⓪ 残留已清理，继续"
+  fi
+elif [ -n "$(sil_procs)" ]; then
+  warn "⓪ --no-clean：检测到既有 sil_bridge（同组同分区会互相抢占，本轮很可能等不到会话）"
+fi
+
 if [ "$do_wait_round" -eq 1 ]; then
   PROBE="$SCRIPT_DIR/hunter_sil_round_wait.py"
   if [ ! -f "$PROBE" ]; then
@@ -135,7 +193,10 @@ cleanup() {
     kill -0 "$LAUNCH_PID" 2>/dev/null && kill -TERM "$LAUNCH_PID" 2>/dev/null || true
   fi
 }
-trap 'cleanup; exit 130' INT TERM
+# V0.2.14：失败退出（die）也必须收尾——旧版 ② 超时直接 exit，把 ros2 launch 与其
+# sil_bridge 留成孤儿，下一轮必然被它抢占分区（就是上面 ⓪a 那段根因）。
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 sleep 3
 kill -0 "$LAUNCH_PID" 2>/dev/null || { tail -n 40 "$LOG_FILE"; die "ros2 launch 启动即退出（上面是日志尾部）" ; }
@@ -161,7 +222,14 @@ done
 if ! grep -q "SIL 会话开始" "$LOG_FILE" 2>/dev/null; then
   warn "已等 ${BOOT_TIMEOUT}s 仍无会话；日志尾部："
   tail -n 20 "$LOG_FILE"
-  die "未建立 SIL 会话：确认仿真实例在做「真 SIL」且当轮 carla.{sim_id}.edge_sensor 已创建" 2
+  if [ -n "$(sil_procs)" ]; then
+    warn "当前 sil_bridge 进程（多于 1 个即同组抢分区，本次必然空转）："
+    sil_procs | sed 's/^/        /' >&2
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sil-bridge 2>/dev/null; then
+    warn "另有 systemd 单元 sil-bridge 在跑：sudo systemctl stop sil-bridge 后重跑"
+  fi
+  die "未建立 SIL 会话：① 仿真实例在做「真 SIL」且当轮 carla.{sim_id}.edge_sensor 已创建；② pgrep -af sil_bridge 只应有一个" 2
 fi
 
 SIM_LINE="$(grep -m1 "SIL 会话开始" "$LOG_FILE")"
