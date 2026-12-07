@@ -358,7 +358,8 @@ def test_decode_rgb_roundtrip_if_cv2_available() -> None:
         assert codec.decode_rgb(b"\x00" * 16, {}) is None
         return
     img = np.zeros((8, 12, 3), dtype=np.uint8)
-    img[:, :, 0] = 200        # BGR 的 B 通道
+    img[:, :, 0] = 200        # BGR 的 B 通道（纯蓝）
+    img[:, :, 2] = 77         # BGR 的 R 通道，让字节序交换可验证
     ok, buf = cv2.imencode(".png", img)
     assert ok
     out = codec.decode_rgb(buf.tobytes(), {"width": 12, "height": 8})
@@ -366,8 +367,9 @@ def test_decode_rgb_roundtrip_if_cv2_available() -> None:
     assert out["encoding"] == "rgb8"
     assert (out["width"], out["height"], out["step"]) == (12, 8, 36)
     assert len(out["data"]) == 8 * 12 * 3
-    # BGR→RGB：原 B=200 应落到输出的 R 通道（每像素第 0 字节）
-    assert out["data"][0] == 200 and out["data"][2] == 0
+    # BGR→RGB：rgb8 字节序是 (R,G,B)——原 R=77 落到第 0 字节，原 B=200 落到第 2 字节
+    # （颜色语义经编解码守恒；早前断言写反，仅在装了 cv2 的环境才会暴露）
+    assert out["data"][0] == 77 and out["data"][2] == 200
 
 
 def test_decode_rgb_invalid_bytes() -> None:

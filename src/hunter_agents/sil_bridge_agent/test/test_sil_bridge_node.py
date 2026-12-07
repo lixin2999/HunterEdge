@@ -1045,6 +1045,83 @@ def test_converge_retires_stale_session_and_zeroes_old_control() -> None:
     assert agent.session.stats()["active"] is False
 
 
+# ---------------------------------------------------------------------------
+# 换轮订阅只由消费线程执行（V0.2.12）
+# ---------------------------------------------------------------------------
+# 现场活体栈（2026-12-07，pid 6007）：发现线程跨线程调 subscribe 永久卡在
+# cimpl 句柄串行化锁（Handle_serialize_enter → usleep），从未进入
+# rd_kafka_subscribe。以下用例锁死「巡检只排队、消费线程才碰句柄」。
+
+
+def test_deferred_discovery_only_queues_without_touching_consumer(caplog) -> None:
+    """运行期巡检判出新一轮 → 只置 _pending_topic，**不得**调用 consumer.subscribe。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    consumer = agent.sensor_consumer
+    assert agent._subscribe_topic(OLD_ROUND) is True
+    _set_view(agent, OLD_ROUND, NEW_ROUND)
+    consumer.subscribed = []                           # 记录后续任何句柄调用
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent._discover_sensor_topic(defer_subscribe=True) == OLD_ROUND
+    assert consumer.subscribed == []                   # 巡检线程没碰过句柄
+    assert agent._pending_topic == NEW_ROUND
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 换轮已排队" in text
+    # 同一目标重复巡检：不重复排队、不重复打日志（每 5s 一轮，否则刷屏）
+    caplog.clear()
+    assert agent._discover_sensor_topic(defer_subscribe=True) == OLD_ROUND
+    assert agent._pending_topic == NEW_ROUND
+    assert "SIL 换轮已排队" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
+def test_apply_pending_subscribes_and_retires_on_consumer_thread(caplog) -> None:
+    """消费线程执行排队的换轮：实名订阅 + 收敛日志 + 旧会话收尾补零速。"""
+    agent = _agent()
+    assert agent.init_kafka() is True
+    agent.running = False
+    assert agent._subscribe_topic(OLD_ROUND) is True   # 当前已绑在旧轮实名 Topic
+    _boot(agent, sim_id=OLD_SIM, topic=OLD_ROUND)
+    agent.on_cmd_vel(_twist(2.0, 0.0))
+    assert agent.session.active is True
+    old_topic = "carla.%s.edge_control" % OLD_SIM
+    _set_view(agent, OLD_ROUND, NEW_ROUND)
+    assert agent._discover_sensor_topic(defer_subscribe=True) == OLD_ROUND
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._apply_pending_subscribe()
+    consumer = agent.sensor_consumer
+    assert consumer.subscribed == [NEW_ROUND]
+    assert agent._sensor_topic == NEW_ROUND
+    assert agent._pending_topic == ""
+    assert agent.session.active is False               # 旧轮次已停
+    assert agent.control_producer.produced[-1]["topic"] == old_topic
+    assert _frames(agent.control_producer)[-1]["linear_x"] == 0.0
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 订阅收敛：%s" % NEW_ROUND in text
+    # 无排队任务 → 完全静默（本函数每拍都被调，不得反复触发 rebalance）
+    consumer.subscribed = []
+    agent._apply_pending_subscribe()
+    assert consumer.subscribed == []
+
+
+def test_kafka_loop_applies_pending_subscribe() -> None:
+    """端到端：消费线程启动后，排队的换轮在下一拍自动执行（不依赖巡检线程）。"""
+    agent = _agent()
+    assert agent.init_kafka() is True                  # sil-sensor 线程已启动
+    try:
+        _set_view(agent, OLD_ROUND, NEW_ROUND)
+        assert agent._discover_sensor_topic(defer_subscribe=True) == ""   # 只排队，不立即生效
+        assert agent._pending_topic == NEW_ROUND
+        deadline = time.time() + 2.0
+        while time.time() < deadline and agent._sensor_topic != NEW_ROUND:
+            time.sleep(0.05)
+        assert agent._sensor_topic == NEW_ROUND
+        assert agent._pending_topic == ""
+        assert agent.sensor_consumer.subscribed == [NEW_ROUND]
+    finally:
+        agent.running = False
+
+
 def test_repeated_boot_logged_once_per_session(caplog) -> None:
     """仿真端会重发 boot：同一 sim_id 只打一条「会话开始」+ 只装载一次航点。
 

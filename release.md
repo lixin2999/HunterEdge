@@ -5729,3 +5729,73 @@ librdkafka 自身 timeout 不生效；ss 全 Send-Q=0；同进程消费者 fetch
 - `README.md`：版本头；§15.9 新增「V0.2.11 元数据探针子进程隔离」告警块（V0.2.10 块尾以四次跟进闭环）；单测数 162→156。
 - `User_Manual.md`：版本头；§11.4 新增第 0i 行（V0.2.11 子进程探针失败语义 + 退役锚点清单）；§11.5 新增 `SIL 元数据探针已恢复` 行，V0.2.9/V0.2.10 四锚点行标注退役。
 - `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（V0.2.11 子进程隔离 + 退役锚点），V0.2.10 行尾以四次跟进闭环。
+
+### 七、五次跟进（2026-12-07 现场：探针面清白，新挂点=跨线程 subscribe）
+
+- V0.2.11 部署后探针面全绿：子进程探针每轮成功（可见 14→15 轮，含新一轮 `sim-20261203092309-aa229fad`）、零「元数据查询失败」、零残留 meta_probe 子进程、线程数 48 稳定无泄漏——子进程隔离机制本身有效。
+- 但冻结复发且签名全新：巡检计数完成到 #11 后冻结、可见轮次已 +1、无「SIL 订阅收敛」日志、分区计数未清零 ⇒ 挂点在「探针返回之后、订阅落地之前」。py-spy native 活体栈决定性：`sil-discovery` 停在 `Consumer_subscribe → Handle_serialize_enter → usleep` 自旋，**从未进入 `rd_kafka_subscribe`**；`sil-sensor` 停在正常的 `Consumer_poll` 定时等待；ss 全 Send-Q=0——毒化面＝ confluent_kafka **cimpl 句柄串行化锁**（poll in-flight 时跨线程 subscribe 永久互等），与 broker/网络无关。
+- 另：codec 单测 `test_decode_rgb_roundtrip_if_cv2_available` 断言写反（rgb8 字节序应为 (R,G,B)），仅在装了 cv2 的环境暴露——已修断言，产品代码 `decode_rgb` 本就正确。
+- 据此出 **V0.2.12：换轮订阅只由消费线程执行**（见下一条）。
+
+## V0.2.12（Date：2026-12-07）
+
+**主题：换轮订阅归位消费线程——cimpl 句柄串行化锁跨线程互等永久卡死 subscribe，巡检线程改为只排队**
+
+### 一、现象与定性
+
+车端 V0.2.11 运行（pid 6007）：子进程探针每轮正常（含判出新一轮），但运行期换轮时
+巡检计数冻结、订阅永不切换，仿真端当轮 `control_received=0` 三十秒超时 fail。
+活体取证（零安装 wchan + py-spy native + sudo ss）：
+
+- `sil-discovery` 线程：`_subscribe_topic → Consumer_subscribe → Handle_serialize_enter → usleep` 自旋，**永不进入 librdkafka 的 `rd_kafka_subscribe`**；
+- `sil-sensor` 线程：`Consumer_poll → rd_kafka_consume0 → cnd_timedwait_abs`（正常定时等待）；
+- 全部 broker 连接 ESTAB、Send-Q=0；无残留探针子进程；线程数稳定。
+
+定性：毒化面从元数据句柄转移到 **confluent_kafka Python 绑定层的消费者句柄串行化锁**——
+poll in-flight 期间另一线程调 subscribe 会无限自旋等锁。同进程里任何「非消费线程触碰
+consumer 句柄」的调用都是同类风险；而 poll 与 subscribe **同线程顺序调用时串行化锁永不
+竞争**。故不必把 Kafka I/O 整体出进程，只需把换轮订阅动作归位到消费线程。
+
+### 二、变更
+
+| 文件 | 变更 |
+| --- | --- |
+| `sil_bridge_agent.py` `_discover_sensor_topic(defer_subscribe=False)` | 运行期巡检（`discovery_loop` 传 True）判出新一轮后**只置 `_pending_topic`** 并打一条 `SIL 换轮已排队：旧 → 新（订阅由消费线程执行；可见 N 轮）`（同一目标去重不刷屏），绝不触碰 consumer 句柄；启动路径 `init_kafka` 默认 False，同步订阅行为逐字不变（那时 poll 线程未启动，无竞争） |
+| `sil_bridge_agent.py` 新增 `_apply_pending_subscribe()` | 换轮订阅**唯一落地点**（只在 sil-sensor 线程调用）：实名订阅 + `SIL 订阅收敛` 日志 + `_retire_stale_session` 旧会话收尾补零速；无排队任务时完全静默（不反复触发 rebalance） |
+| `sil_bridge_agent.py` `kafka_loop` | 循环顶部先调 `_apply_pending_subscribe()`（换轮最多滞后一拍 poll(0.2s)） |
+| `sil_bridge_agent.py` `discovery_loop` / `__init__` / 注释 | 巡检改 `defer_subscribe=True`；新增 `_pending_topic` 状态；`_subscribe_topic` docstring 写入线程契约与活体栈证据 |
+| `test_sil_bridge_node.py` | 新增 3 条：巡检只排队不碰句柄（含去重）/ 消费线程落地订阅+旧会话收尾 / 端到端下一拍自动收敛，156→**159** |
+| `test_codec.py` | 修 `test_decode_rgb_roundtrip_if_cv2_available` 写反的字节序断言（补 R 通道取值让交换可验证）；产品代码无改动 |
+
+### 三、约束
+
+1. **线程契约（单测锁死）**：consumer 句柄的变更类调用（subscribe 等）只允许发生在 sil-sensor 线程，或该线程启动之前（init_kafka）；后续新增跨线程 consumer 调用一律禁止。
+2. 实名订阅 + `earliest` 口径不变（latest 会错过一次性 boot 帧的旧坑不复发）；排队只延迟换轮 ≤1 拍。
+3. 旧会话收尾（向旧 edge_control 补零速）随订阅一并落到消费线程，V0.2.6「换轮必须终止旧会话」约束不变。
+4. 启动路径零变化：冷启动首轮仍同步收敛/退正则，不经排队。
+5. producer 句柄的跨线程（watchdog 断流收尾）维持现状：`poll(0.0)` 非阻塞、无现场竞争证据；若复发同类挂起，按同法排队到 sil-producer 线程。
+
+### 四、验证与部署
+
+- `pytest src/hunter_agents/sil_bridge_agent/test -q` → **159 passed**（py3.12；车端 py3.10 无 cv2 时 codec 用例自动降级分支）。
+- 车端：`colcon build --symlink-install --packages-select sil_bridge_agent` 后重启车端栈（systemd 与手工 launch 二选一）；无新增文件、无配置变更。
+
+### 五、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | 换轮时成对出现 `SIL 换轮已排队：旧 → 新` + ≤1 拍内 `SIL 订阅收敛：新…` | 闭环恢复；**只排队不收敛** ⇒ 消费线程也挂了（py-spy 查 sil-sensor 栈，与历次「巡检冻结」异形） |
+| 2 | 心跳巡检计数 #N 持续增长、ago 不单调变大 | 串行化锁不再被巡检触碰，本挂点物理消除 |
+| 3 | 换轮后仿真端当轮 `control_received` 5~10s 内 >0 | 端到端闭环；别忘了补 `/auto_mission/start_mapping_cruise` |
+| 4 | py-spy 无 sil-meta 线程（V0.2.11 锚点保持）+ `ls /proc/PID/task \| wc -l` 稳定 | 泄漏持续为零 |
+
+V0.2.11 退役锚点清单继续有效（出现 ⇒ 旧版仍在跑）。新失败签名：有「换轮已排队」无「订阅收敛」⇒ 挂点转移至消费线程（取证优先，不盲改）。
+纪律项不变：**先仿真后车端**（12-03 场第四次违反）；同 group 双消费者二选一；链路恢复后必须补 `start_mapping_cruise`。
+
+### 六、文档同步
+
+三册升 **V2.42**（基线 V0.2.12）：
+
+- `README.md`：版本头；§15.9 新增「V0.2.12 换轮订阅归位消费线程」告警块（V0.2.11 块尾以五次跟进闭环）；单测数 156→159。
+- `User_Manual.md`：版本头；§11.4 新增第 0j 行（换轮排队→收敛成对锚点 + 线程契约）；§11.5 新增 `SIL 换轮已排队` 判读行。
+- `Deployment_Guide.md`：版本头与变化块；§9.7 故障表新增一行（V0.2.12 cimpl 串行化锁定性 + 新失败签名），V0.2.11 行尾以五次跟进闭环。

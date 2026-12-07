@@ -312,6 +312,7 @@ class SilBridgeAgent:
         self._meta_conf: Optional[Dict[str, Any]] = None   # 子进程探针 conf 快照（V0.2.11）
         self._meta_probe_fn = run_meta_probe               # 可注入探针缝（单测用）
         self._sensor_topic = ""           # 已收敛到的实名 Topic（空 = 仍用正则）
+        self._pending_topic = ""          # 巡检排队的换轮目标（V0.2.12，由消费线程执行）
         self._visible_sensor_topics: List[str] = []
         self._assigned_partitions = 0     # 由 on_assign / on_revoke 维护
         self._subscribe_ts = 0.0
@@ -561,12 +562,20 @@ class SilBridgeAgent:
         threading.Thread(target=self.watchdog_loop, name="sil-watchdog", daemon=True).start()
         # 单独一条发现线程：元数据探针是阻塞的子进程等待（硬截止 timeout+1s），放进
         # 看门狗会把断流判定一起卡住；它同时负责静默自检与「新一轮仿真换了 sim_id」的跟踪。
+        # V0.2.12：本线程判出新一轮后**不再触碰 consumer 句柄**——只排队 _pending_topic，
+        # 订阅动作由 sil-sensor 线程执行（跨线程 subscribe 会卡死在 cimpl 句柄串行化锁）。
         threading.Thread(target=self.discovery_loop, name="sil-discovery", daemon=True).start()
         return True
 
     def kafka_loop(self) -> None:
-        """传感器消费主循环（独立线程）。"""
+        """传感器消费主循环（独立线程）。
+
+        V0.2.12：本线程同时是换轮订阅的**唯一执行者**——poll 与 subscribe 同线程顺序
+        调用，cimpl 的句柄串行化锁永不与其他线程互等（现场活体栈证明跨线程 subscribe
+        会永久卡死在 Handle_serialize_enter 自旋，见 _subscribe_topic 注释）。
+        """
         while self.running:
+            self._apply_pending_subscribe()        # V0.2.12：执行巡检排队的换轮
             consumer = self.sensor_consumer
             if consumer is None:
                 time.sleep(0.2)
@@ -650,7 +659,15 @@ class SilBridgeAgent:
         return topics
 
     def _subscribe_topic(self, topic: str) -> bool:
-        """实名订阅单个 Topic（rebalance 回调必须一直挂着，否则分区静默空转）。"""
+        """实名订阅单个 Topic（rebalance 回调必须一直挂着，否则分区静默空转）。
+
+        ⚠ V0.2.12：只允许在**消费线程启动之前**（init_kafka 同步收敛）或 **sil-sensor
+        （kafka_loop）线程内**调用。现场 py-spy 活体栈（2026-12-07，pid 6007）：poll
+        in-flight 时跨线程调用 subscribe 会卡死在 confluent_kafka cimpl 的句柄串行化锁
+        （``Consumer_subscribe → Handle_serialize_enter → usleep`` 自旋），**永不进入**
+        ``rd_kafka_subscribe``——发现线程冻结、换轮与会话整场随之停摆。巡检线程已改为
+        只排队 ``_pending_topic``，由 :meth:`_apply_pending_subscribe` 在本消费线程落地。
+        """
         consumer = self.sensor_consumer
         if consumer is None:
             return False
@@ -735,7 +752,7 @@ class SilBridgeAgent:
             len(self._visible_sensor_topics), latest or "无",
             float(self.config.get("topic_discovery_interval_s", 5.0)))
 
-    def _discover_sensor_topic(self) -> str:
+    def _discover_sensor_topic(self, defer_subscribe: bool = False) -> str:
         """收敛到 broker 上「最新一轮」的 ``carla.{sim_id}.edge_sensor``。
 
         ``carla.*`` 是每轮仿真按 sim_id 新建的一次性主题，broker 会长期堆积历史
@@ -746,6 +763,10 @@ class SilBridgeAgent:
         V0.2.7：本方法同时是**启动时的首轮订阅入口**（init_kafka 先调它、再决定是否
         退回正则），且换轮次时会终止旧会话。返回当前绑定的实名 Topic；看不见或查询
         失败返回空串/原值。所有失败只 WARN，绝不打断消费。
+
+        V0.2.12：``defer_subscribe=True``（运行期巡检）时判出新一轮后**只排队**
+        ``_pending_topic`` 就返回，订阅由消费线程执行——本线程绝不触碰 consumer 句柄；
+        启动时 ``init_kafka`` 默认 False 直接同步订阅（那会儿 poll 线程还没启动，无串行化竞争）。
         """
         if self.sensor_consumer is None:
             return ""
@@ -762,6 +783,15 @@ class SilBridgeAgent:
                 self._note_round_wait(latest)
                 return latest
             previous = self._sensor_topic
+            if defer_subscribe:
+                # V0.2.12：跨线程 subscribe 会永久卡在 cimpl 句柄串行化锁（现场活体栈），
+                # 运行期换轮只排队，订阅/旧会话收尾全部交给 sil-sensor 线程。
+                if self._pending_topic != latest:
+                    self._pending_topic = latest
+                    logger.info(
+                        "SIL 换轮已排队：%s → %s（订阅由消费线程执行；可见 %d 轮）",
+                        previous or "正则", latest, len(candidates))
+                return previous
             if not self._subscribe_topic(latest):
                 return previous
             logger.info(
@@ -774,6 +804,28 @@ class SilBridgeAgent:
             # 无论成败都记一次"完成了一轮巡检"：心跳里的 ago 才是卡死判据。
             self._discovery_round += 1
             self._discovery_last_ts = time.time()
+
+    def _apply_pending_subscribe(self) -> None:
+        """V0.2.12：换轮订阅的唯一落地点——只在 sil-sensor（kafka_loop）线程调用。
+
+        poll 与 subscribe 同线程顺序执行，cimpl 句柄串行化永不与其他线程互等；
+        订阅成功后在同一处收尾旧会话（补一帧零速），保持 V0.2.6 的「换轮必须
+        终止旧会话」约束不变。
+        """
+        topic = self._pending_topic
+        if not topic:
+            return
+        self._pending_topic = ""
+        previous = self._sensor_topic
+        if topic == previous:
+            return
+        if not self._subscribe_topic(topic):
+            return
+        logger.info(
+            "SIL 订阅收敛：%s（可见 %d 轮：%s）；只订最新一轮，历史轮次不再回放",
+            topic, len(self._visible_sensor_topics),
+            ", ".join(sim_id_from_topic(t) or t for t in self._visible_sensor_topics))
+        self._retire_stale_session(previous, topic)
 
     def _tick_heartbeat(self, now: float) -> bool:
         """心跳节拍（V0.2.8）：由 10Hz 看门狗调用，与巡检线程**彻底解耦**。"""
@@ -882,7 +934,7 @@ class SilBridgeAgent:
             if not self.running:
                 break
             try:
-                self._discover_sensor_topic()
+                self._discover_sensor_topic(defer_subscribe=True)   # V0.2.12：只排队，不触碰句柄
                 self._diagnose_silence(time.time())
             except Exception as exc:  # noqa: BLE001  发现失败绝不影响消费
                 self._discovery_last_error = str(exc)
