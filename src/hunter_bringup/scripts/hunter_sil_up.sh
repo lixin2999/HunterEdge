@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.20）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.21）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -24,6 +24,8 @@
 #   每轮末尾有两道「速度对账」闸门（V0.2.20）：③a 回显节点自报的直行速度上限，
 #   ⑤ 把车端活动 yaml 的 cruise_max_speed 与仓库模板对照，不一致时直接打印可执行的
 #   sudo sed 修复命令。目的：不再出现「改了生成器但车端仍是旧值」而白跑一整轮。
+#   V0.2.21 再加一道 ⑤b：文件对了但节点还在用旧值时，自动重发一次 start_mapping_cruise
+#   触发参数热重载（热重载现在会一并读回 cruise_*），追不上才判定为可执行体未更新。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -54,9 +56,13 @@
 #     每次都得再清一个孤儿。cleanup 现在对桥接做兜底清扫（systemd 单元在跑时不碰）。
 #   · **cruise_* 是「生成时烧进 yaml」的字面值**（V0.2.20）：改 gen_sil_waypoints.py /
 #     sil_waypoints.example.yaml 只影响**下次生成**，车端 /etc/hunter/sil_waypoints.d/ 与
-#     活动文件不会自动更新；且 cruise_max_speed_ 只在节点 init 读一次，改完必须重跑本脚本。
-#     ③a 与 ⑤ 就是为这条纪律设的对账闸门（2026-12-08 现场：生成器已改 1.2，车端仍 0.1，
-#     日志稳定刷 v=0.10，仿真端「指令到达但不执行」，整轮位移 0.22m）。
+#     活动文件不会自动更新。③a 与 ⑤ 就是为这条纪律设的对账闸门（2026-12-08 现场：
+#     生成器已改 1.2、车端仍 0.1，日志稳定刷 v=0.10，整轮位移 0.22m）。
+#   · **参数生效点差一轮**（V0.2.21）：auto_mission 在 init 就从参数服务读 cruise_*，
+#     而活动文件要到 sil_bridge 收到 boot 帧（带 map_id）后才被覆盖——init 永远早于覆盖，
+#     所以节点初值必然是「上一轮的值」；旧版 reloadWaypointsFromFile() 又只解析 waypoints、
+#     从不重读 cruise_*，于是改文件怎么重启都对不上。V0.2.21 让热重载一并读回 cruise_*，
+#     「改文件 → 重发 start_mapping_cruise」即可生效；⑤b 对不上时会自动帮你重发一次。
 #   · 本脚本不新增任何 ROS 话题/服务/消息：只 tail 日志认锚点 + 调既有服务。
 #   · 本文件必须 LF 行尾（Windows 新建需字节级确认，否则 Linux 报 exit 127）。
 set -uo pipefail
@@ -347,6 +353,8 @@ if [ "$do_arm" -eq 1 ]; then
   done
   if [ -n "$started_line" ]; then
     log "③a 节点生效：$(printf '%s' "$started_line" | sed 's/.*自动巡航已启动/自动巡航已启动/')"
+    node_speed="$(printf '%s' "$started_line" \
+      | sed -n 's/.*直行速度上限 \([0-9.][0-9.]*\) m\/s.*/\1/p')"
   else
     warn "③a 日志里没有「自动巡航已启动」：巡航未真正进入 active（见 ④ 的四项排查）"
   fi
@@ -369,13 +377,13 @@ if [ "$do_verify" -eq 1 ]; then
   fi
 fi
 
-# ---- ⑤ 巡航速度自检（活动 yaml vs 仓库模板）----
+# ---- ⑤ 巡航速度自检（活动 yaml vs 仓库模板 vs 节点自报）----
 # V0.2.20：两道白跑的教训——cruise_* 不会随生成器/模板更新，而巡航“看得见的”只有日志里的
 #   v=… 与面板上的控制量；等到发现车不动时一整轮已经跑完。本步把“文件里到底是多少”摆出来，
 #   与 ③a 的节点值、仓库模板三方对照：
 #     模板（期望） ≠ 车端 yaml（实际被 launch 读取） → 改生成器/模板但没重新生成部署；
-#     车端 yaml    ≠ ③a 日志（节点真正吃到的）     → 改了文件但没重启节点。
-log "⑤ 巡航速度自检（活动 yaml vs 仓库模板）"
+#     车端 yaml    ≠ ③a 日志（节点真正吃到的）     → 交给 ⑤b：V0.2.21 前是“重启也没用”（见下）。
+log "⑤ 巡航速度自检（活动 yaml vs 仓库模板 vs 节点）"
 MAP_ID="$(printf '%s' "$SIM_LINE" | sed -n 's/.*[[:space:]]map=\([^[:space:]]*\).*/\1/p')"
 TEMPLATE_YAML=""
 for cand in "$SCRIPT_DIR/../config/sil_waypoints.example.yaml" \
@@ -404,8 +412,8 @@ elif [ -n "$want_speed" ] && [ -n "$file_speed" ] && num_eq "$file_speed" "$want
   log "   ✓ 与仓库期望一致，无需处理"
 elif [ -n "$want_speed" ]; then
   warn "   × 不一致：车端 ${file_speed:-（未设置）} ≠ 仓库期望 ${want_speed}"
-  warn "     cruise_* 是生成时烧进 yaml 的字面值，改生成器/模板不会回写车端；且 cruise_max_speed_"
-  warn "     只在节点 init 读一次——改完必须重跑本脚本。以下命令可直接复制执行："
+  warn "     cruise_* 是生成时烧进 yaml 的字面值，改生成器/模板不会回写车端；节点自报值见 ③a。"
+  warn "     以下命令可直接复制执行（改完重发 start_mapping_cruise 即生效，不需重启节点）："
   # d 目录是源头（boot 会按 map_id 用它覆盖活动文件），两边都要改才能长期一致
   fix_list="$WAYPOINTS_ACTIVE"
   if [ -n "$MAP_ID" ] && [ -f "/etc/hunter/sil_waypoints.d/sil_waypoints_${MAP_ID}.yaml" ]; then
@@ -421,6 +429,38 @@ $WAYPOINTS_ACTIVE"
   echo
   warn "     活动文件若本来没有该键，sed 不会新增行：改用 echo '    cruise_max_speed: ${want_speed}' | sudo tee -a <文件>"
   warn "     同批还有 cruise_min_speed / cruise_turn_speed（V0.2.19 定为 0.3 / 0.8）；车端缺行会落 C++ 默认 0.2 / 0.4"
+fi
+
+# ---- ⑤b 节点自报值 vs 文件值（V0.2.21：热重载到底生效没）----
+# 2026-12-08 现场就卡在这一态：③a=0.1、⑤ 文件=1.2 同时出现。不是 sed 没生效，而是
+#   ① auto_mission init 读参数早于 boot 按 map_id 覆盖活动文件（必然差一轮）；
+#   ② 旧版 reloadWaypointsFromFile() 只解析 waypoints，从不重读 cruise_*。
+# V0.2.21 让热重载一并读回 cruise_*，于是「重发一次 start」就能追上文件值——
+# 本步就是这条自愈路径；重发后仍对不上，才判定为可执行体没编进去。
+if [ "$do_arm" -eq 1 ] && [ -n "${node_speed:-}" ]; then
+  if [ -z "$file_speed" ]; then
+    warn "   · 活动文件没有 cruise_max_speed 键：节点用 launch/C++ 注入值 ${node_speed}，不算不一致"
+  elif num_eq "$node_speed" "$file_speed"; then
+    log "   ✓ 节点自报 ${node_speed} = 文件 ${file_speed}：三层贯通"
+  else
+    warn "   × 节点自报 ${node_speed} ≠ 文件 ${file_speed:-（未设置）}：节点吃的是上一轮的值"
+    warn "     init 早于 boot 覆盖活动文件，且旧版热重载不重读 cruise_*（V0.2.20 只报不改）；"
+    warn "     V0.2.21 起热重载会一并读回——这里自动重发一次 start_mapping_cruise 触发它："
+    timeout 10 ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger \
+      >/dev/null 2>&1 || warn "     重发失败（服务 10s 无响应，按 ④ 的 a)/d) 两项查）"
+    for _ in $(seq 1 8); do
+      sleep 0.5
+      node_speed="$(grep '自动巡航已启动' "$LOG_FILE" 2>/dev/null | tail -n 1 \
+        | sed -n 's/.*直行速度上限 \([0-9.][0-9.]*\) m\/s.*/\1/p')"
+      [ -n "$node_speed" ] && [ -n "$file_speed" ] && num_eq "$node_speed" "$file_speed" && break
+    done
+    if [ -n "$node_speed" ] && [ -n "$file_speed" ] && num_eq "$node_speed" "$file_speed"; then
+      log "   ✓ 重发后节点已切到 ${node_speed}（热重载生效，本轮速度是对的）"
+    else
+      warn "   × 重发后节点仍是 ${node_speed:-（无）}：可执行体还是旧版 auto_mission"
+      warn "     colcon build --packages-select auto_mission 后重跑本脚本（脚本本身不需编译）"
+    fi
+  fi
 fi
 
 log "════ 编排完成：栈由本脚本托管（日志见 $LOG_FILE，Ctrl+C 优雅退出）════"

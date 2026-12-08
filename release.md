@@ -6269,7 +6269,7 @@ bash src/hunter_bringup/scripts/hunter_sil_up.sh
 | --- | --- | --- |
 | 1 | ⑤ 打 `✓ 与仓库期望一致` 且 ③a 的数值相同 | 三层贯通，可看车动不动的真结果 |
 | 2 | ⑤ 打 `× 不一致` + 两条 sed | 就是本轮要根治的场景：执行命令后重跑 |
-| 3 | ⑤ ✓ 但 ③a 仍是旧值 | 改了文件没重启节点（init 只读一次） |
+| 3 | ⑤ ✓ 但 ③a 仍是旧值 | 改了文件没重启节点（init 只读一次）；**V0.2.21 现场更正：重启也没用，见 V0.2.21 第二节** |
 | 4 | `bash -n hunter_sil_up.sh` 通过 | 已在本机用 Git Bash 跑通（语法 + ⑤ 的四个分支 + sed 命令实际生效） |
 
 ### 六、未闭环
@@ -6281,5 +6281,100 @@ bash src/hunter_bringup/scripts/hunter_sil_up.sh
 ### 七、文档同步
 
 三册版本头升 **V2.50**（基线 V0.2.20），且 `Deployment_Guide.md` §9 的 SIL 编排步骤补 ③a / ⑤ 两道闸门。
+
+---
+
+## V0.2.21（Date：2026-12-08）
+
+**主题：`③a=0.1` 与 `⑤=1.2` 同时出现——参数生效点差一轮，热重载从不读 `cruise_*`**
+
+### 一、现象：两道闸门第一次全跑通，证明「对齐了也没用」
+
+V0.2.20 落地的当晚现场输出：
+
+```
+[sil] ③a 节点生效：自动巡航已启动，共 8 个航点，直行速度上限 0.1 m/s
+[sil] ⑤ 巡航速度自检（活动 yaml vs 仓库模板）
+[sil]    车端活动文件 /etc/hunter/sil_waypoints.yaml：cruise_max_speed = 1.2
+[sil]    仓库模板 hunter_bringup/scripts/../config/sil_waypoints.example.yaml：cruise_max_speed = 1.2
+[sil]    ✓ 与仓库期望一致，无需处理
+```
+
+文件层已经对齐（操作者已按 V0.2.20 的 sed 把 `.d/` 与活动文件都改成 `1.2`，`⑤` 打 ✓），但节点自报**仍是 0.1**。V0.2.20 验收表第 3 行把这一态判成「改了文件没重启节点」——**实测重启节点同样无效**，因为下一次 init 读到的还是上一轮的内容。
+
+同一轮的其他证据：`[建图] 暂停巡航` 92 次、`/perception/fused_objects` 有帧（5.3Hz）但 `objects: []`、面板 `自车状态 · 速度 0.00`。
+
+### 二、根因：时序差一轮 + 解析器不看它，各一条
+
+1. **init 早于 boot 覆盖**：`auto_mission` 在构造期 `declareParameters()` 后立刻 `L389 cruise_max_speed_ = get_parameter("cruise_max_speed").as_double();`，而 `/etc/hunter/sil_waypoints.yaml` 要等 sil_bridge 收到 boot 帧（带 `map_id`）才从 `/etc/hunter/sil_waypoints.d/sil_waypoints_<Map>.yaml` 覆盖写入。**节点启动时读到的必然是上一轮留下的那份文件**——”重启节点“只会让它把上一轮再读一次，永远追不上本轮部署。
+2. **热重载从不读 `cruise_*`**：`reloadWaypointsFromFile()`（L573-662）的行扫描状态机只认 `waypoints:`；cruise 参数与它同在一个文件、同一段 `ros__parameters` 下，却没被带上。于是即使启动后重新发起巡航，动参也不会更新。
+
+两层叠加 ⇒ 参数永久差一轮，改文件、重启节点、重发起巡航，三条路都堵死。V0.2.20 只暴露了这个矛盾，V0.2.21 才修。
+
+### 三、改动
+
+`src/auto_mission/src/auto_mission_node.cpp`：
+
+1. 新增文件级 `parseYamlScalar()`：从 `key: value  # 注释` 取标量（去行内注释 + `std::stod` 严格校验，`used==0` 或抛异常则返回 false），**解析失败一律保持原值**——宁可沿用 init 值，也不能因一行拼写错误把速度清成 0（那会变成“巡航启动但原地不动”）。
+2. 新增 `kReloadParamKeys[]`：`cruise_max_speed` / `cruise_min_speed` / `cruise_turn_speed` / `cruise_reach_dist` / `cruise_brake_dist` / `cruise_kp_yaw` / `cruise_max_yaw_rate` / `cruise_yaw_slow_deg` / `cruise_min_turn_radius` / `cruise_odom_timeout`。`cruise_cmd_rate` **故意排除**：改它必须重建 cruise timer（周期在构造期定死），热改会让定时器与 `/cmd_vel` 实发频率错配。
+3. `reloadWaypointsFromFile()` 的行扫描增加 `else` 分支收集同文件动参，**先收后应用**：waypoints 解析失败直接 return，不会出现“参数改了但航点没用上”的半应用状态。
+4. 应用阶段用 `kSlots[]` 成员指针表落值，并在成功日志里追加一行 `动参已按文件更新： cruise_max_speed 0.1→1.2；`——这是“热重载真的改了参数”的唯一证据。`cruise_min_speed > cruise_max_speed` 时按上限截断并 WARN。
+5. **只覆盖文件里真正出现的键**：生成器的 `.d/` 产物没有 `cruise_odom_timeout`，因此 launch 注入的 4.0s（V0.2.18）不会被模板里的 1.0s 退回。
+
+`src/hunter_bringup/scripts/hunter_sil_up.sh`：
+
+6. ③a 顺带把节点速度提取到 `node_speed`（`sed -n 's/.*直行速度上限 \([0-9.][0-9.]*\) m\/s.*/\1/p'`）；
+7. 新增 **⑤b 自愈闸门**：节点值 ≠ 文件值时自动重发一次 `start_mapping_cruise` 触发热重载，2s 内轮询 8 次复核——追上打 `✓ 重发后节点已切到 X`；追不上则判定“可执行体还是旧版 auto_mission”并给 `colcon build --packages-select auto_mission`；文件里根本没这个键时明确说明“节点用 launch/C++ 注入值，不算不一致”，不误报。
+
+### 四、现场用法
+
+只有脚本改动（本次已在仓里）：
+
+```bash
+bash src/hunter_bringup/scripts/hunter_sil_up.sh
+```
+
+C++ 改动必须先编译，否则 ⑤b 会一直停在“可执行体还是旧版”：
+
+```bash
+colcon build --packages-select auto_mission && source install/setup.bash
+```
+
+改 yaml 之后**不需要重启节点**：重发 `/auto_mission/start_mapping_cruise` 即生效（⑤b 会自动帮你发一次）。
+
+预期输出（差一轮 → 自动追上）：
+
+```
+[sil] ③a 节点生效：自动巡航已启动，共 8 个航点，直行速度上限 0.1 m/s
+[sil] ⑤ 巡航速度自检（活动 yaml vs 仓库模板 vs 节点）
+[sil]    车端活动文件 /etc/hunter/sil_waypoints.yaml：cruise_max_speed = 1.2
+[sil]    ✓ 与仓库期望一致，无需处理
+[sil] !    × 节点自报 0.1 ≠ 文件 1.2：节点吃的是上一轮的值
+[sil] !      init 早于 boot 覆盖活动文件，且旧版热重载不重读 cruise_*（V0.2.20 只报不改）；
+[sil] !      V0.2.21 起热重载会一并读回——这里自动重发一次 start_mapping_cruise 触发它：
+[sil]    ✓ 重发后节点已切到 1.2（热重载生效，本轮速度是对的）
+```
+
+### 五、验收口径
+
+| # | 输出形态 | 判读 |
+| --- | --- | --- |
+| 1 | ⑤b `✓ 节点自报 1.2 = 文件 1.2：三层贯通` | 一次起栈就对齐（init 恰好读到新文件），最优态 |
+| 2 | ⑤b `×` → `✓ 重发后节点已切到 1.2` | 差一轮的自愈路径，本轮速度已对 |
+| 3 | ⑤b `×` → `× 重发后仍是 0.1` | 可执行体未更新：`colcon build --packages-select auto_mission` |
+| 4 | ⑤b `· 活动文件没有 cruise_max_speed 键` | 节点走 launch/C++ 注入值，不是缺陷 |
+| 5 | `bash -n` + 四态模拟 | 已在本机 Git Bash 跑通（③a 行提取、A/B/C/D 四态、sed 命令回归） |
+
+### 六、未闭环
+
+1. **C++ 改动本机无法编译验证**（Windows 无 ROS2）：仅做逻辑核对，`parseYamlScalar` 的空值 / 非数字 / 行首注释三种边界按实现推演通过，需车端 `colcon build` 才能确认。
+2. 车是否真动仍未证：③a 变 1.2 只说明参数到位，`apply_control` 是否采纳要看面板 `自车状态 · 速度`。
+3. **并行存在第二条“车不动”通路**：`[建图] 暂停巡航` 本轮 92 次（≈ 每 3s 一次，正好是 `RCLCPP_WARN_THROTTLE` 周期），条件是 `behavior.mode != "AUTO" || health==CRITICAL` → `mapping_paused_` 恒真 → 巡航控制循环直接停车。这条与速度参数无关，需单独查 `behavior_state.mode`。
+4. `/perception/fused_objects` 有帧但 `objects: []`：避障闸仍是“盲开”，与 V0.2.19 同一未闭环项。
+5. `cruise_cmd_rate` / `cruise_standoff_m` / `cruise_curb_margin_m` / `waypoint_xytol` 等仍在生成器里但不在热重载列（前一个需重建 timer，后几个无对应成员）。
+
+### 七、文档同步
+
+三册版本头升 **V2.51**（基线 V0.2.21）；`Deployment_Guide.md` §9.4 补 ⑤b 与四态判读，并更正 V0.2.20 验收表第 3 行的判读（重启同样无效）。
 
 

@@ -564,6 +564,50 @@ bool AutoMissionNode::parseWaypoint(const std::string & entry, Waypoint & wp)
 }
 
 // ==========================================================================
+// V0.2.21：从 "key: value  # 注释" 取一个标量（content 已去掉行首空白）
+//
+// 解析失败一律返回 false 并保持调用方原值不动：宁可沿用 init 时的参数，
+// 也不能因为一行注释/拼写错误把速度清成 0（那会变成"巡航启动但原地不动"）。
+// ==========================================================================
+static bool parseYamlScalar(const std::string & content, const char * key, double & out)
+{
+  const std::string prefix = std::string(key) + ":";
+  if (content.rfind(prefix, 0) != 0) {
+    return false;
+  }
+  std::string val = content.substr(prefix.size());
+  const auto hash = val.find('#');
+  if (hash != std::string::npos) {
+    val = val.substr(0, hash);
+  }
+  const auto first = val.find_first_not_of(" \t");
+  if (first == std::string::npos) {
+    return false;
+  }
+  try {
+    size_t used = 0;
+    const double parsed = std::stod(val.substr(first), &used);
+    if (used == 0) {
+      return false;
+    }
+    out = parsed;
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+//: 与 waypoints 同文件、且热重载需要一并对齐的动参（顺序即日志顺序）
+//  cruise_cmd_rate 故意不在列：改它必须重建 cruise timer（周期在构造期定死），
+//  热改会让 20Hz 定时器与 /cmd_vel 实发频率错配——改它请重启节点。
+static const char * const kReloadParamKeys[] = {
+  "cruise_max_speed", "cruise_min_speed", "cruise_turn_speed",
+  "cruise_reach_dist", "cruise_brake_dist", "cruise_kp_yaw",
+  "cruise_max_yaw_rate", "cruise_yaw_slow_deg", "cruise_min_turn_radius",
+  "cruise_odom_timeout",
+};
+
+// ==========================================================================
 // 从 params_file_ 重新读取 waypoints（热重载）
 //
 // 使用行扫描状态机而非引入 yaml-cpp 依赖：waypoint_recorder 保存的文件
@@ -585,6 +629,9 @@ bool AutoMissionNode::reloadWaypointsFromFile(std::string & msg)
   }
 
   std::vector<std::string> entries;
+  // V0.2.21：同文件的 cruise_* 动参先收集、解析成功后再统一应用（失败不半应用）
+  std::vector<std::string> live_keys;
+  std::vector<double> live_vals;
   bool in_waypoints = false;
   std::string line;
   while (std::getline(in, line)) {
@@ -624,6 +671,18 @@ bool AutoMissionNode::reloadWaypointsFromFile(std::string & msg)
       }
     } else if (content.rfind("waypoints:", 0) == 0) {
       in_waypoints = true;
+    } else {
+      // V0.2.21：活动 yaml 由 boot 帧按 map_id 覆盖写入，节点 init 早于这次覆盖，
+      //   于是 cruise_* 永远是"上一轮的值"（2026-12-08 现场：文件 1.2、节点仍 0.1）。
+      //   在热重载里一并读回来，才能做到"改文件 → 重发巡航"即生效。
+      double got = 0.0;
+      for (const char * key : kReloadParamKeys) {
+        if (parseYamlScalar(content, key, got)) {
+          live_keys.emplace_back(key);
+          live_vals.push_back(got);
+          break;
+        }
+      }
     }
   }
   in.close();
@@ -650,11 +709,55 @@ bool AutoMissionNode::reloadWaypointsFromFile(std::string & msg)
 
   waypoints_ = parsed;
   syncWaypointRuntime();   // V0.1.00：新增航点以"零失败"入列，删除的裁掉尾部
+
+  // ---- V0.2.21 动参热应用 ----
+  // 只覆盖文件里真正出现的键：生成器的 *.d 产物不含 cruise_odom_timeout 之类时，
+  //   launch 注入值（V0.2.18 放宽到 4.0s）不会被退回 1.0s。
+  static const struct LiveParamSlot {
+    const char * key;
+    double AutoMissionNode::* slot;
+  } kSlots[] = {
+    {"cruise_max_speed", &AutoMissionNode::cruise_max_speed_},
+    {"cruise_min_speed", &AutoMissionNode::cruise_min_speed_},
+    {"cruise_turn_speed", &AutoMissionNode::cruise_turn_speed_},
+    {"cruise_reach_dist", &AutoMissionNode::cruise_reach_dist_},
+    {"cruise_brake_dist", &AutoMissionNode::cruise_brake_dist_},
+    {"cruise_kp_yaw", &AutoMissionNode::cruise_kp_yaw_},
+    {"cruise_max_yaw_rate", &AutoMissionNode::cruise_max_yaw_rate_},
+    {"cruise_yaw_slow_deg", &AutoMissionNode::cruise_yaw_slow_deg_},
+    {"cruise_min_turn_radius", &AutoMissionNode::cruise_min_turn_radius_},
+    {"cruise_odom_timeout", &AutoMissionNode::cruise_odom_timeout_},
+  };
+  std::ostringstream live_note;
+  for (const auto & s : kSlots) {
+    for (size_t i = 0; i < live_keys.size(); ++i) {
+      if (live_keys[i] != s.key) {
+        continue;
+      }
+      const double before = this->*(s.slot);
+      this->*(s.slot) = live_vals[i];
+      if (std::fabs(before - live_vals[i]) > 1e-9) {
+        live_note << " " << s.key << " " << before << "→" << live_vals[i] << "；";
+      }
+      break;
+    }
+  }
+  if (cruise_min_speed_ > cruise_max_speed_) {
+    RCLCPP_WARN(get_logger(),
+      "[巡航] 热重载后参数矛盾：cruise_min_speed=%.2f > cruise_max_speed=%.2f，"
+      "已按上限截断（巡航段“临门蠕动”会让到达判定永远差一点）",
+      cruise_min_speed_, cruise_max_speed_);
+    cruise_min_speed_ = cruise_max_speed_;
+  }
+
   std::ostringstream oss;
   oss << "热重载成功，共 " << waypoints_.size() << " 个航点：";
   for (size_t i = 0; i < waypoints_.size(); ++i) {
     oss << "\n  [" << i << "] " << waypoints_[i].label
         << " (" << waypoints_[i].x << ", " << waypoints_[i].y << ")";
+  }
+  if (!live_note.str().empty()) {
+    oss << "\n  动参已按文件更新：" << live_note.str();
   }
   msg = oss.str();
   RCLCPP_INFO(get_logger(), "[巡航] %s", msg.c_str());
