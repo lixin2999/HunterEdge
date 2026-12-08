@@ -5986,4 +5986,65 @@ V0.2.11 退役锚点清单继续有效（出现 ⇒ 旧版仍在跑）。新失�
 
 三册版本头升 **V2.46**（基线 V0.2.16），仅在版本头指向本条目；本章节（V0.2.14/V0.2.15）的现场口径不变。
 
+---
+
+## V0.2.17（Date：2026-12-08）
+
+**主题：`start_mapping_cruise` 热重载遇空行直接 terminate（`substr(npos)`）——SIL「巡航服务永远无响应」的真因**
+
+### 一、现象与定性（2026-12-08 00:52 现场）
+
+- 脚本 ③ **连续 15 次** `巡航服务 10s 无响应（第 i/15 次）`，`④` 采样 `/cmd_vel` 4s **零帧**；但同一份日志里 `auto_mission_node` 一直在打 `[待命心跳] 未启动巡航，已按 5.0Hz 发送零速 /cmd_vel`，桥接也已打 `地图 Town06 航点已装载`。
+- 崩溃点在日志末尾，且是**进程级**：
+
+  ```
+  [auto_mission_node-8] terminate called after throwing an instance of 'std::out_of_range'
+  [auto_mission_node-8]   what():  basic_string::substr: __pos (which is 18446744073709551615) > this->size() (which is 0)
+  [ERROR] [auto_mission_node-8]: process has died [pid 5358, exit code -6, ...]
+  ```
+
+- `18446744073709551615` = `std::string::npos`；`size() (which is 0)` 说明触发它的那一行是**空行**。
+- 时间线自洽：节点 08:50:57 起栈（用旧的活动航点文件，安全）→ 5Hz 待命心跳 → 08:52:17 桥接 boot 帧把 `sil_waypoints_Town06.yaml` 覆盖到 `/etc/hunter/sil_waypoints.yaml` → 脚本 ③ 首次调服务 → 热重载扫到空行 → `std::terminate` → 此后 15 次全是在 `wait_for_service` 里空等。
+- 同步排除的旁因：depth 5.2Hz / rgb 6.3Hz / lidar 9.2Hz、`send_errors=0`、`behavior.mode=AUTO` 全部正常 ⇒ **与管道、决策、带宽无关**（推翻此前“3.5MB 单帧拖死管道”的定性）。
+
+### 二、根因
+
+`reloadWaypointsFromFile()` 取行内容的实现：
+
+```cpp
+const auto content = line.substr(line.find_first_not_of(" \t") == std::string::npos ?
+                                 std::string::npos : line.find_first_not_of(" \t"));
+```
+
+空行（或纯空白行）时 `find_first_not_of` 返回 `npos`，代码把 `npos` 直接传给 `substr`；`substr(pos)` 要求 `pos <= size()`，`npos > size()` ⇒ 抛 `std::out_of_range`。异常发生在 `start_mapping_cruise` 服务回调内，默认单线程执行器无捕获 ⇒ `std::terminate`。
+
+**为何“待命正常、一连服务就死”**：这条路径只在调 `start_mapping_cruise` 时才走到（`loadWaypoints()` 读的是参数数组，不扫文件）。V0.2.0 起航点由 `gen_sil_waypoints.py` 生成、boot 帧按地图覆盖，产物含空行即必中招；换地图之前的旧活动文件恰好无空行，所以问题一直未暴露。
+
+### 三、改动
+
+1. `src/auto_mission/src/auto_mission_node.cpp`（`reloadWaypointsFromFile`）：改为显式判空——
+
+   ```cpp
+   const auto first = line.find_first_not_of(" \t");
+   const std::string content = (first == std::string::npos) ? std::string() : line.substr(first);
+   ```
+
+   空行/纯空白行落到原有的 `if (content.empty()) continue;`，语义与注释意图一致。
+2. `src/hunter_bringup/scripts/hunter_sil_up.sh`（③）：每次 `timeout 10` 超时后先查日志最近一条 `process has died`，命中 `auto_mission` 就打印 12 行摘录并以**退出码 4** 结束，不再把 15×(10+2)s 全耗光（仿真端 30s 就判死，后面 150s 纯属浪费）；取证提示改为 `pgrep -af auto_mission_node` + `ros2 service list | grep auto_mission`（旧提示里的 `ps -p $(pgrep …)` 在进程已退出时会自报错）。脚本头与参数说明同步为 V0.2.17。
+
+### 四、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | 重编 `auto_mission` 后重跑脚本 | ③ 一次返回 `success=True`，不再出现 `std::out_of_range` |
+| 2 | 日志出现 `[巡航] 热重载成功，共 N 个航点` | N 与航点文件条目数一致 |
+| 3 | 若仍崩（其他原因） | 脚本会在 ④ 之前以退出码 4 停手并摘出 `terminate/what()`，不再空耗整轮 |
+| 4 | 人工 yaml 含空行 / 纯空白行 | 不崩，空行被跳过 |
+
+部署：`colcon build --symlink-install --packages-select auto_mission hunter_bringup`。
+
+### 五、文档同步
+
+三册版本头升 **V2.47**（基线 V0.2.17），仅在版本头指向本条目；本章节（V0.2.14/V0.2.15/V0.2.16）的现场口径不变。
+
 

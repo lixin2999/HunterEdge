@@ -595,8 +595,13 @@ bool AutoMissionNode::reloadWaypointsFromFile(std::string & msg)
     {
       line = line.substr(0, hash_pos);
     }
-    const auto content = line.substr(line.find_first_not_of(" \t") == std::string::npos ?
-                                     std::string::npos : line.find_first_not_of(" \t"));
+    // V0.2.17：原写法是 substr(find_first_not_of(...) == npos ? npos : ...)，而
+    //   substr(npos) 会抛 std::out_of_range。yaml 里只要有一个空行（gen_sil_waypoints
+    //   的产物就有），start_mapping_cruise 的热重载就会 std::terminate 整个节点
+    //   （exit code -6，异常文本里 size()==0 即"这一行是空行"），随后服务永久消失、
+    //   /cmd_vel 只剩待命心跳的残留帧——现场表现为"巡航服务 15 次全部 10s 无响应"。
+    const auto first = line.find_first_not_of(" \t");
+    const std::string content = (first == std::string::npos) ? std::string() : line.substr(first);
     if (content.empty()) {
       continue;
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.16）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.17）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -30,7 +30,8 @@
 #   HUNTER_SIL_ROUND_TIMEOUT ⓪ 等当轮 carla.*.edge_sensor 出现的秒数（默认 300）
 #   HUNTER_SIL_ROUND_MAX_AGE ⓪ 最新轮 sim_id 时间戳允许的最大年龄（默认 900s，超出只告警）
 #   HUNTER_SIL_ARM_DELAY     会话建立后等多少秒再发起巡航（默认 2；留给 TF/odom 起来）
-#   HUNTER_SIL_ARM_RETRIES   巡航服务重试次数（默认 15，每次间隔 2s）
+#   HUNTER_SIL_ARM_RETRIES   巡航服务重试次数（默认 15，每次间隔 2s；检测到 auto_mission
+#                            崩溃则立即停手并摘日志，不再白耗剩余轮次）
 #   HUNTER_SIL_AUTO_ARM      1=自动发起巡航（默认），0=不发起
 #   HUNTER_SIL_EXTRA_ARGS    追加给 ros2 launch 的参数串（现场应急）
 #
@@ -276,8 +277,21 @@ if [ "$do_arm" -eq 1 ]; then
     out="$(timeout 10 ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger 2>&1)"
     svc_rc=$?
     if [ "$svc_rc" -eq 124 ]; then
+      # V0.2.17：先判节点死活，再谈“主循环卡住”。2026-12-08 现场：auto_mission_node 在
+      #   start_mapping_cruise 的热重载里崩掉（std::out_of_range），服务随进程一起消失，
+      #   之后每次 `ros2 service call` 都在 wait_for_service 里空等满 10s，15 次共耗 180s——
+      #   远超仿真端 30s 判死窗口，等于把整轮仿真耗光才报“巡航始终未发起”。
+      died_line="$(grep -E 'process has died' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)"
+      case "$died_line" in
+        *auto_mission*)
+          warn "   auto_mission_node 已崩溃，重试无意义（日志摘录）："
+          grep -n -E 'auto_mission|terminate|what\(\)' "$LOG_FILE" 2>/dev/null |
+            tail -n 12 | sed 's/^/        /' >&2 || true
+          die "auto_mission_node 起栈后崩溃：先修上面 terminate/what() 指出的异常，再重跑本脚本" 4
+          ;;
+      esac
       warn "   巡航服务 10s 无响应（第 ${i}/${ARM_RETRIES} 次）：auto_mission 主循环可能已卡住"
-      warn "   取证：ros2 node list | grep auto_mission；ps -o pid,pcpu,pmem,stat -p \$(pgrep -f auto_mission_node)"
+      warn "   取证：pgrep -af auto_mission_node（空=节点已退出）；ros2 service list | grep auto_mission"
       sleep 2
       i=$((i + 1))
       continue
