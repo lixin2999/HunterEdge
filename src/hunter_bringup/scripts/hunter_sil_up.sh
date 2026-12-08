@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.3）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.5）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -36,6 +36,17 @@
 #   V0.3.3 按时间窗取证结果把「收尾断流」升级为**仿真端整体停写（四流同停，已定性）**，
 #   并新增「绑到已停写旧轮 / 会话已断」分档；同时**撤回 V0.3.1 第五节与 V0.3.2 第三节**
 #   （那两条判读建立在未转义方括号的 grep 上，恒不命中，见纪律段）。
+#   V0.3.4 补 ⑥ 的观测盲区：V0.3.3 的所有分档都以 `/chassis/state 断流`（n_stall>0）为前提，
+#   而 2026-12-08 16:34 那轮 n_stall=0（ego_state 恰好是唯一零丢弃的流）却同时出现
+#   「彩色图像超时 14 次 / 点云超时 2 次 / depth 实测 0.0Hz」，⑥ 照样打 ✓ —— 感知塌了一半却全绿。
+#   本版新增**不依赖 n_stall** 的「感知流大面积超时」档（△），以及「无会话计数高但取不到
+#   传感器 age」兜底档（V0.3.3 档 1 依赖 age 字段，取不到时 dead_round 恒 0，等于静默失效）。
+#   V0.3.5 修 V0.3.4 档 8 的**误报**：V0.3.4 判据里「深度图未就绪 > 0」单独一条就能命中，
+#   而 vision_perception 起栈头几秒**必打 1 条**「深度图未就绪」⇒ 每轮首判必然打 △。
+#   2026-12-08 17:07 那轮就是：首判 点云 1 / 图像 8（< 阈值 10）/ 深度未就绪 1，唯一命中的是
+#   深度那条启动噪声，而同一轮面板 depth 实测 16.5Hz、rgb 15.8Hz、lidar 30.8Hz（运行期健康）。
+#   本版把深度判据改为 ≥ GATE6_DEPTH_NA_MIN（默认 5），且档 8 命中时按**实际命中的条件**
+#   分支输出证据，不再一律搬 16:34 那轮的 98% 丢弃数据；首判另加噪声提示。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -56,6 +67,13 @@
 #   GATE6_NOSESSION_AGE_S    ⑥ 判「绑到已停写旧轮」的传感器 age 阈值（默认 60s）：
 #                            日志有 `SIL 链路：无会话` 且末条 `传感器 age=…ms` 折算 > 该值
 #                            ⇒ 打 ×「本轮白跑」，优先于一切断流分档（V0.3.3）
+#   GATE6_PERCEPTION_TO_MIN  ⑥ 判「感知流大面积超时」的超时次数阈值（默认 10）：
+#                            n_stall=0 但 彩色图像超时 / 点云数据超时 达该值 ⇒ 打 △（V0.3.4）
+#   GATE6_DEPTH_NA_MIN       ⑥ 判「深度链路未就绪」的条数阈值（默认 5）：`深度图未就绪|深度图失效`
+#                            达该值 ⇒ 也打 △。V0.3.4 原用「> 0」，但起栈头几秒必打 1 条启动噪声
+#                            ⇒ 每轮首判必然误报；2026-12-08 17:07 那轮即此坑（V0.3.5）
+#   GATE6_NOSESSION_COUNT_MIN ⑥ 兜底：SIL 无会话计数达该值（默认 20）却取不到 `传感器 age`
+#                            ⇒ 打 △「档 1 判据失效，请人工确认」（V0.3.4）
 #
 # ⚠ 纪律
 #   · **先起仿真、确认当轮 carla.{sim_id}.edge_sensor 已创建，再跑本脚本**。
@@ -112,6 +130,36 @@
 #     ② ⑥ 打 △「仿真端整体停写」（四流同停）⇒ 仿真端收尾/断流，车端无责；
 #     ③ ⑥ 打 ×「运行期断流」⇒ 才去查桥接消费。
 #     **不要再用「`[巡航] 已暂停` 0 条」当判据**（见上一条，那条 grep 恒为 0）。
+#   · **感知塌方先查仿真端限流与录制带宽，别查车端**（V0.3.4）：2026-12-08 16:34 那轮 SIL 链路
+#     本身健康（会话已建立、4288 帧回传、0 上行错误、控制延迟 10ms、控制频率 20.0Hz），但仿真端
+#     流表 depth 已发 22 / **限流丢弃 1220（98%）⇒ 实测 0.0Hz**、lidar 丢 68%、rgb 丢 79%、
+#     imu 丢 44%，而 **ego_state 丢 0**（所以 /chassis/state 不断流、⑥ 打 ✓）；同轮录制
+#     **4293 MB** 并持续 `PUT .../hunter-rosbag/...` 上传平台。depth 0Hz 会让 vision_perception
+#     深度不可用、/perception/fused_objects 可能只剩 lidar 目标。降载用 EDGE_LINK_DEPTH_FPS /
+#     EDGE_LINK_MAX_RECORD_BYTES，改 .env 后必须重启 huntersim up。
+#   · **车端发了指令 ≠ 仿真端执行**（V0.3.4）：同一轮面板「最新指令 v 1.20 m/s · ω −0.09 / 0.30」
+#     （ω 有变化 ⇒ 非静止帧）、控制源 EdgeLink、`autopilot=False`、`tm_managed=0`，但 CARLA 侧
+#     实际 `throttle=0.00 brake=0.30`、自车 0.00 m/s；场景 `ego_brake` 自称
+#     `semantics=expectation_only（评估场景非指令）` 却真的压了 brake。属**跨仓只读**，车端无责。
+#     车端自证只需一条：`ros2 topic echo /cmd_vel --once`（linear.x 非 0 即车端无责）。
+#   · ⚠ **评估口径可能与 cruise_max_speed 不匹配**（V0.3.4，待现场确认）：同一轮场景
+#     `desired=3.0 m/s`、车端 `cruise_max_speed=1.2`（③a/⑤/⑤b 三层贯通已生效），评估判
+#     「速度偏差 2.90 m/s ✗ 上限 1.15」= desired − actual ⇒ **即使车端跑满 1.2 m/s，偏差仍有
+#     3.0−1.2=1.8 > 1.15，仍然不通过**；要过线需 cruise_max_speed ≥ 1.85。**改速前必须先确认
+#     评估分母是「场景 desired」还是「车端设定值」**，否则白改。
+#   · **「深度图未就绪」1~2 条是起栈噪声，不是感知塌方**（V0.3.5）：vision_perception 启动时
+#     深度图还没到，必打 1 条「深度图未就绪」，此后 depth 正常就不再打。判塌方要看三样：
+#     ① ⑥「同停取证」里深度未就绪是否 ≥ 5（GATE6_DEPTH_NA_MIN）或图像/点云是否达阈值；
+#     ② 面板流表 depth 的**实测 Hz**（不是「已发布」列）；③ 录制切片上传时段（见下条）。
+#   · **depth/lidar 塌方发生在 rosbag 切片上传期间**（V0.3.5）：2026-12-08 17:07 那轮录制只有
+#     213 KB、运行期 depth 16.5Hz（对比 16:34 那轮 4293 MB / 0.0Hz）⇒ 上一版的降载建议有效；
+#     但该轮**终态** depth 又掉到 0.0Hz（已发 22 / 限流丢 3978）、lidar 7.3Hz（丢 5755），
+#     日志同段全是 slice uploaded / cloud upload ⇒ **上传挤占**才是后半程塌方源。
+#     取证：面板流表「已发送」vs「限流丢弃」的时间分布，与 uploader 日志时段对齐。
+#   · ⚠ **面板「最新指令」可能远小于 ③a 的 1.2**（V0.3.5）：17:07 那轮 ③a/⑤/⑤b 三层贯通 1.2，
+#     但面板最新指令是 v 0.20 m/s（低于 cruise_min_speed 0.3）⇒ 巡航当时在某个降速分支
+#     （到点 / 避障 / yaw_slow）。不要因此改 cruise_*；取证 grep -nE '\[巡航\] 目标' $LOG_FILE
+#     | tail -5 看 v= 与「障碍=」「航向偏差=」再判断。车端自证仍是 ros2 topic echo /cmd_vel --once。
 #   · 本脚本不新增任何 ROS 话题/服务/消息：只 tail 日志认锚点 + 调既有服务。
 #   · 本文件必须 LF 行尾（Windows 新建需字节级确认，否则 Linux 报 exit 127）。
 set -uo pipefail
@@ -307,6 +355,20 @@ fi
 #       已暂停` 0 条 ⇒ 病根不是 ESTOP」）：那两条用的 `grep -c '[巡航] …'` 未转义方括号，
 #       在 BRE 下 `[巡航]` 是 bracket expression，**恒不命中**。实测日志里两条都有
 #       （`[巡航] 目标[1/8] 距离=83.84m v=1.20`、`[巡航] 已暂停` 3s 节流成对刷）。
+#   (8) **V0.3.3 的分档全部以 `n_stall>0` 为前提，存在观测盲区**（V0.3.4）：2026-12-08 16:34 那轮
+#       `ego_state` 恰好是唯一零丢弃的流（已发 3033 / 丢弃 0）⇒ `n_stall=0`、⑥ 打 ✓，但同一屏
+#       已打出「图像超时 14｜点云超时 2」，仿真端 depth 实测 **0.0Hz**（限流丢弃 98%）。感知塌了
+#       一半却全绿。本版新增**不依赖 n_stall** 的「感知流大面积超时」档（△），判据 = 彩色图像超时
+#       或点云超时 ≥ GATE6_PERCEPTION_TO_MIN（默认 10），或深度图未就绪 ≥ GATE6_DEPTH_NA_MIN（V0.3.5）。
+#   (9) **档 1 的 age 判据会静默失效**（V0.3.4）：`传感器 age=…ms` 只在特定时机打，取不到时
+#       `dead_round` 恒 0。16:34 正常轮是 `SIL 无会话 4` 条（起栈头几秒）+ age 空；15:27 白跑轮是
+#       40 条 + age=10210s。本版加兜底：无会话计数 ≥ GATE6_NOSESSION_COUNT_MIN（默认 20）且 age
+#       取不到 ⇒ 打 △ 点名「档 1 判据失效，请人工确认」，不再静默滑到别的档。
+#   (10) **档 8 的深度判据「> 0」过宽，每轮首判必误报**（V0.3.5）：vision_perception 启动时
+#       深度图还没到，必打 1 条「深度图未就绪」⇒ n_depth_na 至少 1 ⇒ 档 8 无条件命中。
+#       2026-12-08 17:07 那轮首判 = 点云 1 / 图像 8（< 10）/ 深度未就绪 1，唯一命中项是启动噪声，
+#       而同一轮面板 depth 实测 16.5Hz、运行期健康 ⇒ 误报。本版改为 ≥ GATE6_DEPTH_NA_MIN（默认 5），
+#       且档 8 文案按**实际命中的条件**分支（图像/点云达阈值 vs 仅深度达阈值），首判另加噪声提示。
 #   本函数必须在 INT/TERM trap 之前定义（trap 里要调它）。
 gate6_link_check() {
   local tag="${1:-未定时刻}"
@@ -317,6 +379,10 @@ gate6_link_check() {
   local now_ts tail_gap is_tail
   local n_lidar_to n_vision_to n_odom_to n_nosession all_stop dead_round
   local sensor_age_ms sensor_age_s
+  local n_depth_na perc_to_min nosess_cnt_min depth_na_min
+  perc_to_min="${GATE6_PERCEPTION_TO_MIN:-10}"
+  nosess_cnt_min="${GATE6_NOSESSION_COUNT_MIN:-20}"
+  depth_na_min="${GATE6_DEPTH_NA_MIN:-5}"
   n_stall="$(grep -c 'ESTOP（/chassis/state 断流' "$LOG_FILE" 2>/dev/null || true)"
   n_estop="$(grep -c 'ESTOP（/emergency_stop 收到急停信号' "$LOG_FILE" 2>/dev/null || true)"
   n_fault="$(grep -c 'ESTOP（底盘故障' "$LOG_FILE" 2>/dev/null || true)"
@@ -330,6 +396,8 @@ gate6_link_check() {
   n_odom_to="$(grep -c 'FAST-LIO2 /Odometry 超时' "$LOG_FILE" 2>/dev/null || true)"
   n_nosession="$(grep -c 'SIL 链路：无会话' "$LOG_FILE" 2>/dev/null || true)"
   : "${n_lidar_to:=0}" "${n_vision_to:=0}" "${n_odom_to:=0}" "${n_nosession:=0}"
+  n_depth_na="$(grep -cE '深度图未就绪|深度图失效' "$LOG_FILE" 2>/dev/null || true)"
+  : "${n_depth_na:=0}"
   all_stop=0; dead_round=0; sensor_age_ms=""; sensor_age_s=""
   if [ "$n_stall" -gt 0 ] && [ "$n_lidar_to" -gt 0 ] \
      && [ "$n_vision_to" -gt 0 ] && [ "$n_odom_to" -gt 0 ]; then
@@ -370,7 +438,7 @@ gate6_link_check() {
 
   log "⑥ SIL 链路断流自检（decision_making 三种 ESTOP 来源）［${tag}］"
   log "   ESTOP 计数：/chassis/state 断流 ${n_stall}｜急停 ${n_estop}｜底盘故障 ${n_fault}｜[巡航] 已暂停 ${n_paused}"
-  log "   同停取证：点云超时 ${n_lidar_to}｜图像超时 ${n_vision_to}｜/Odometry 超时 ${n_odom_to}｜SIL 无会话 ${n_nosession}｜传感器 age ${sensor_age_s:-（无）}s"
+  log "   同停取证：点云超时 ${n_lidar_to}｜图像超时 ${n_vision_to}｜深度未就绪 ${n_depth_na}｜/Odometry 超时 ${n_odom_to}｜SIL 无会话 ${n_nosession}｜传感器 age ${sensor_age_s:-（无）}s"
   if [ "$dead_round" = "1" ]; then
     warn "   × **绑到已停写的旧轮 / 仿真端早已停写** —— 本轮白跑，车端无责"
     warn "     桥接 ${n_nosession} 次打「SIL 链路：无会话」，末条传感器 age=${sensor_age_s}s（阈值 ${nosess_thr}s），"
@@ -440,8 +508,53 @@ gate6_link_check() {
     warn "   × 底盘故障 ${n_fault} 次 → ESTOP"
     warn "     ros2 topic echo /chassis/state --once   # 看 fault_code 与 vehicle_state"
     grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+  elif [ "$n_nosession" -ge "$nosess_cnt_min" ] && [ -z "${sensor_age_s:-}" ]; then
+    warn "   △ **SIL 无会话 ${n_nosession} 次（≥${nosess_cnt_min}）但取不到传感器 age** —— V0.3.3 档 1 判据失效"
+    warn "     档 1 靠日志里的 传感器 age=…ms 折算 > ${nosess_thr}s 判「绑到已停写旧轮」；age 取不到时"
+    warn "     dead_round 恒 0，本该报「本轮白跑」的一轮会静默滑到别的档。请人工确认："
+    warn "       grep -nE 'SIL 链路|SIL 发现心跳' $LOG_FILE | tail -20"
+    warn "       grep -oE '可见 [0-9]+ 轮' $LOG_FILE | tail -3        # 冻结 = 没新轮"
+    warn "       grep -oE '订阅=carla\.[^,]*' $LOG_FILE | tail -1      # 订阅锁在哪个 sim_id"
+    warn "       grep -nE '传感器 age' $LOG_FILE | tail -3             # 确认 age 字段是否真的没打"
+    warn "     参考：15:27 白跑轮 = 40 条无会话 + age=10210s；16:34 正常轮 = 4 条（起栈头几秒）+ age 空。"
+  elif [ "$n_vision_to" -ge "$perc_to_min" ] || [ "$n_lidar_to" -ge "$perc_to_min" ] \
+       || [ "$n_depth_na" -ge "$depth_na_min" ]; then
+    # V0.3.5：按**实际命中的条件**分支出证据，不再一律搬 16:34 那轮（本轮可能只是启动噪声）
+    if [ "$n_vision_to" -ge "$perc_to_min" ] || [ "$n_lidar_to" -ge "$perc_to_min" ]; then
+      warn "   △ **感知流大面积超时**（点云 ${n_lidar_to} / 彩色图像 ${n_vision_to} / 深度未就绪 ${n_depth_na}；阈值 ${perc_to_min}/${depth_na_min}）—— 车端无责"
+      warn "     /chassis/state 未断流（${n_stall} 次）但感知已塌：2026-12-08 16:34 那轮仿真端 depth 已发 22 /"
+      warn "     限流丢弃 1220（98%）⇒ 实测 0.0Hz、lidar 丢 68%、rgb 丢 79%，而 ego_state 丢 0（所以 ⑥ 打 ✓）。"
+      warn "     先查仿真端：流表「限流丢弃」列 + 录制体积（那轮 4293 MB 并持续 PUT hunter-rosbag 上传平台）。"
+      warn "     降载口径：EDGE_LINK_DEPTH_FPS / EDGE_LINK_MAX_RECORD_BYTES，改 .env 后必须重启 huntersim up。"
+    else
+      warn "   △ **深度链路未就绪**（深度未就绪 ${n_depth_na} 次 ≥ ${depth_na_min}；点云 ${n_lidar_to} / 图像 ${n_vision_to} 未达阈值 ${perc_to_min}）—— 车端无责"
+      warn "     2026-12-08 17:07 那轮：运行期 depth 16.5Hz / rgb 15.8Hz / lidar 30.8Hz、录制仅 213 KB ⇒"
+      warn "     上一版的降载建议有效；但**终态** depth 又掉到 0.0Hz（已发 22 / 限流丢 3978）、lidar 7.3Hz（丢 5755），"
+      warn "     日志同段全是 slice uploaded / cloud upload ⇒ **rosbag 切片上传挤占**才是后半程塌方源。"
+      warn "     取证：面板流表「已发送」vs「限流丢弃」的时间分布，与 uploader 日志时段对齐。"
+    fi
+    warn "     车端侧印证："
+    warn "       ros2 topic hz /camera/color/image_raw --window 50 | tail -2"
+    warn "       ros2 topic hz /camera/depth/image_rect_raw --window 50 | tail -2"
+    warn "       ros2 topic hz /lidar_points --window 50 | tail -2"
+    warn "       ros2 topic hz /perception/fused_objects --window 50 | tail -2"
+    warn "     ⚠ depth 0Hz 会让 vision_perception 深度不可用 ⇒ /perception/fused_objects 可能只剩 lidar 目标。"
+    warn "     ⚠ 别改 chassis_timeout / QoS / 航点参数：那条链（ego_state）本轮是健康的。"
+    if [ "$tag" = "起栈后首判" ]; then
+      warn "     ⚠ 这是「起栈后首判」，样本只有起栈后十几秒：起栈头几秒的 1~2 条「深度图未就绪」属启动噪声。"
+      warn "       以「整轮结束终判」为准（V0.3.5 起深度判据已改为 ≥ ${depth_na_min} 条，单条噪声不再命中）。"
+    fi
+    warn "     ⚠ 车不动时先分清两条：ros2 topic echo /cmd_vel --once 看 linear.x ——"
+    warn "       非 0 而车不动 ⇒ 仿真端（CARLA throttle/brake、场景 ego_brake 动作）；"
+    warn "       明显小于 ③a 的巡航上限（如 0.20）⇒ 巡航在降速分支，取证："
+    warn "       grep -nE '\[巡航\] 目标' $LOG_FILE | tail -5"
   else
     log "   ✓ 三种 ESTOP 来源均未出现：/chassis/state 未断流（**仅截至「${tag}」时刻**）"
+    if [ "$n_vision_to" -gt 0 ] || [ "$n_lidar_to" -gt 0 ] || [ "$n_depth_na" -gt 0 ]; then
+      warn "     ⚠ 感知流有超时但未达阈值（点云 ${n_lidar_to} / 图像 ${n_vision_to} / 深度未就绪 ${n_depth_na}；阈值 ${perc_to_min}/${depth_na_min}）："
+      warn "       起栈头十几秒属正常启动噪声（「深度图未就绪」1~2 条尤属正常），终判再看；"
+      warn "       持续偏高先查仿真端限流丢弃、录制体积与 rosbag 切片上传时段。"
+    fi
   fi
 }
 
