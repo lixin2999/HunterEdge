@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.21）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.0）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -26,6 +26,8 @@
 #   sudo sed 修复命令。目的：不再出现「改了生成器但车端仍是旧值」而白跑一整轮。
 #   V0.2.21 再加一道 ⑤b：文件对了但节点还在用旧值时，自动重发一次 start_mapping_cruise
 #   触发参数热重载（热重载现在会一并读回 cruise_*），追不上才判定为可执行体未更新。
+#   V0.3.0 再加一道 ⑥：日志里出现「AUTO → ESTOP（/chassis/state 断流」就直接点名
+#   SIL 链路 ego_state 断流（车端无责），不必等跑完 218s 才发现白跑。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -63,6 +65,11 @@
 #     所以节点初值必然是「上一轮的值」；旧版 reloadWaypointsFromFile() 又只解析 waypoints、
 #     从不重读 cruise_*，于是改文件怎么重启都对不上。V0.2.21 让热重载一并读回 cruise_*，
 #     「改文件 → 重发 start_mapping_cruise」即可生效；⑤b 对不上时会自动帮你重发一次。
+#   · **车不动先看 ⑥、别先怀疑参数**（V0.3.0）：2026-12-08 现场车 78% 的时间被掐死，
+#     根因是 /chassis/state（sil_bridge 从 Kafka ego_state 流发布）出现秒级空洞 →
+#     decision_making 判 chassis_stale（age > chassis_timeout）→ ESTOP → auto_mission
+#     的 mapping_paused_ 置位 → 巡航发零速。ESTOP 段 571s+1034s=1605s，与 532 次
+#     「[巡航] 已暂停」×3s 节流完全吻合。⑥ 一旦命中就直接点名，车端无责。
 #   · 本脚本不新增任何 ROS 话题/服务/消息：只 tail 日志认锚点 + 调既有服务。
 #   · 本文件必须 LF 行尾（Windows 新建需字节级确认，否则 Linux 报 exit 127）。
 set -uo pipefail
@@ -461,6 +468,48 @@ if [ "$do_arm" -eq 1 ] && [ -n "${node_speed:-}" ]; then
       warn "     colcon build --packages-select auto_mission 后重跑本脚本（脚本本身不需编译）"
     fi
   fi
+fi
+
+# ---- ⑥ SIL 链路 ego_state 断流闸门（V0.3.0）----
+# 2026-12-08 现场定案：车不动 78% 的时间不是车端问题，而是
+#   /chassis/state（sil_bridge 从 Kafka ego_state 流发布）出现秒级空洞 →
+#   decision_making 判 chassis_stale（age > chassis_timeout）→ ESTOP →
+#   auto_mission 的 mapping_paused_ 置位 → 巡航发零速。
+#   ESTOP 段 571s + 1034s = 1605s，与 532 次「[巡航] 已暂停」×3s 完全吻合。
+# 本步只要在日志里看到这一句就直接点名，不必等跑完一整轮才发现白跑。
+# ⚠ 同一段断流两个订阅者看到的长度不同：`ros2 topic hz`（默认 RELIABLE）看到
+#   max 2.686s，decision_making 原为 BEST_EFFORT（SensorDataQoS）看到 age 4.016s，
+#   刚好撞穿 4.0s 阈值。V0.3.0 已把它的 chassis/estop 订阅改 RELIABLE，
+#   理论上断流会向 2.686s 收敛、离 4.0s 阈值有余量；若仍命中就要查桥接消费停顿。
+n_stall="$(grep -c 'ESTOP（/chassis/state 断流' "$LOG_FILE" 2>/dev/null || true)"
+n_estop="$(grep -c 'ESTOP（/emergency_stop 收到急停信号' "$LOG_FILE" 2>/dev/null || true)"
+n_fault="$(grep -c 'ESTOP（底盘故障' "$LOG_FILE" 2>/dev/null || true)"
+n_paused="$(grep -c '\[巡航\] 已暂停' "$LOG_FILE" 2>/dev/null || true)"
+: "${n_stall:=0}" "${n_estop:=0}" "${n_fault:=0}" "${n_paused:=0}"
+
+log "⑥ SIL 链路断流自检（decision_making 三种 ESTOP 来源）"
+if [ "$n_stall" -gt 0 ]; then
+  warn "   × /chassis/state 断流 ${n_stall} 次 → ESTOP，巡航被掐死"
+  warn "     sil_bridge 从 Kafka ego_state 流发 /chassis/state，秒级空洞会撞穿 chassis_timeout"
+  warn "     （SIL 放宽到 4.0s）→ ESTOP → auto_mission mapping_paused_ → 巡航发零速。"
+  warn "     车端无责：这是 SIL 链路/桥接消费问题，不是巡航参数或航点问题。"
+  warn "     暂停累计 ${n_paused} 次 × 3s 节流 ≈ $((n_paused * 3))s 被掐死。"
+  warn "     验证 QoS 丢包假设（V0.3.0 已把 decision_making 的 chassis/estop 订阅改 RELIABLE）："
+  warn "       ros2 topic hz /chassis/state --qos-profile reliable --window 200 | tail -3"
+  warn "       ros2 topic hz /chassis/state --qos-profile sensor_data --window 200 | tail -3"
+  warn "     两者 max 差距大 ⇒ BEST_EFFORT 丢包；若改 RELIABLE 后仍命中，需查桥接消费停顿。"
+  grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+elif [ "$n_estop" -gt 0 ]; then
+  warn "   × /emergency_stop 急停信号 ${n_estop} 次 → ESTOP"
+  warn "     发布者只可能是 command_agent（平台指令）或 auto_mission（障碍物自触发）："
+  warn "       ros2 topic info -v /estop ; ros2 topic echo /estop --once"
+  grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+elif [ "$n_fault" -gt 0 ]; then
+  warn "   × 底盘故障 ${n_fault} 次 → ESTOP"
+  warn "     ros2 topic echo /chassis/state --once   # 看 fault_code 与 vehicle_state"
+  grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+else
+  log "   ✓ 三种 ESTOP 来源均未出现：/chassis/state 未断流"
 fi
 
 log "════ 编排完成：栈由本脚本托管（日志见 $LOG_FILE，Ctrl+C 优雅退出）════"

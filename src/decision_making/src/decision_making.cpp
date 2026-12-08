@@ -46,11 +46,24 @@ DecisionMaking::on_configure(const rclcpp_lifecycle::State &)
   remote_sub_ = create_subscription<hunter_msgs::msg::ChassisCommand>(
     remote_topic_, rclcpp::SensorDataQoS(),
     std::bind(&DecisionMaking::remoteCallback, this, std::placeholders::_1));
+  // V0.3.0：chassis / estop 两个订阅从 BEST_EFFORT 改 RELIABLE，与发布端对齐。
+  //   2026-12-08 现场定案：sil_bridge 发 /chassis/state 是 RELIABLE+KEEP_LAST(1)，
+  //   而本节点用 SensorDataQoS()（BEST_EFFORT）订阅 —— DDS 语义下 BEST_EFFORT reader
+  //   **不请求重传**，丢了就永久丢。同一段断流两个订阅者看到的长度不同：
+  //   `ros2 topic hz`（默认 RELIABLE）max 2.686s，本节点实测 age 达 4.016s，
+  //   刚好撞穿 chassis_timeout=4.0s（V0.2.18 放宽值）→ 判 ESTOP → auto_mission 的
+  //   mapping_paused_ 置位 → 巡航发零速。ESTOP 段 571s+1034s=1605s，与 532 次
+  //   「[巡航] 已暂停」×3s 节流完全吻合（车 78% 的时间被掐死）。
+  //   改 RELIABLE 后能收到重传，断流长度向 2.686s 收敛，离 4.0s 阈值有余量；
+  //   实车 CAN 100Hz 同样受益，100ms 制动语义一字不动。
+  //   ⚠ 继续放宽 chassis_timeout 属于掩盖问题，本次刻意不动阈值。
   chassis_sub_ = create_subscription<hunter_msgs::msg::ChassisState>(
-    chassis_topic_, rclcpp::SensorDataQoS(),
+    chassis_topic_, rclcpp::QoS(10).reliable(),
     std::bind(&DecisionMaking::chassisCallback, this, std::placeholders::_1));
+  // 同理 /estop：command_agent 与 auto_mission 都以 RELIABLE 发布急停信号，
+  //   BEST_EFFORT 订阅等于允许急停信号丢包 —— 这是安全语义上的漏洞，一并修。
   estop_sub_ = create_subscription<std_msgs::msg::Bool>(
-    estop_topic_, rclcpp::SensorDataQoS(),
+    estop_topic_, rclcpp::QoS(10).reliable(),
     std::bind(&DecisionMaking::estopCallback, this, std::placeholders::_1));
 
   // 发布：仅发布行为状态给 planning/control，不越权发布最终指令

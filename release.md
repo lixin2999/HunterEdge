@@ -6369,12 +6369,169 @@ colcon build --packages-select auto_mission && source install/setup.bash
 
 1. **C++ 改动本机无法编译验证**（Windows 无 ROS2）：仅做逻辑核对，`parseYamlScalar` 的空值 / 非数字 / 行首注释三种边界按实现推演通过，需车端 `colcon build` 才能确认。
 2. 车是否真动仍未证：③a 变 1.2 只说明参数到位，`apply_control` 是否采纳要看面板 `自车状态 · 速度`。
-3. **并行存在第二条“车不动”通路**：`[建图] 暂停巡航` 本轮 92 次（≈ 每 3s 一次，正好是 `RCLCPP_WARN_THROTTLE` 周期），条件是 `behavior.mode != "AUTO" || health==CRITICAL` → `mapping_paused_` 恒真 → 巡航控制循环直接停车。这条与速度参数无关，需单独查 `behavior_state.mode`。
+3. **并行存在第二条“车不动”通路**：`[建图] 暂停巡航` 本轮 92 次（≈ 每 3s 一次，正好是 `RCLCPP_WARN_THROTTLE` 周期），条件是 `behavior.mode != "AUTO" || health==CRITICAL` → `mapping_paused_` 恒真 → 巡航控制循环直接停车。这条与速度参数无关，需单独查 `behavior_state.mode`。**V0.3.0 现场定案：这不是“并行通路”而是本轮唯一主因 —— `behavior.mode=ESTOP`，根因是 `/chassis/state` 断流，见 V0.3.0 第二、三节。**
 4. `/perception/fused_objects` 有帧但 `objects: []`：避障闸仍是“盲开”，与 V0.2.19 同一未闭环项。
 5. `cruise_cmd_rate` / `cruise_standoff_m` / `cruise_curb_margin_m` / `waypoint_xytol` 等仍在生成器里但不在热重载列（前一个需重建 timer，后几个无对应成员）。
 
 ### 七、文档同步
 
 三册版本头升 **V2.51**（基线 V0.2.21）；`Deployment_Guide.md` §9.4 补 ⑤b 与四态判读，并更正 V0.2.20 验收表第 3 行的判读（重启同样无效）。
+
+---
+
+## V0.3.0（Date：2026-12-08）
+
+**主题：`/chassis/state` 断流撞穿 4.0s 阈值 → ESTOP → 巡航 78% 的时间被掐死；`decision_making` 订阅 QoS 从 BEST_EFFORT 改 RELIABLE，并新增 ⑥ 断流闸门**
+
+### 一、现象：V0.2.21 把速度修对了，车还是不动
+
+V0.2.21 现场验证通过（`colcon build` 55.3s，③a 由 `0.1` 变 `1.2`，⑤b 打 `✓ 节点自报 1.2 = 文件 1.2：三层贯通`），但车依然几乎不动：
+
+- 整轮位移 Δx=+18.7m、Δy=-9.4m ≈ **21m / 218.6s ≈ 0.096 m/s**
+- `grep -c '[巡航] 已暂停'` = **107**（后续轮达 **532**）
+- 面板 `自车状态 速度 0.00 m/s`，仿真日志刷 `ego_speed_stuck: desired=3.0 m/s actual=0.00 m/s (throttle=0.84 brake=0.00)`
+
+### 二、根因：一条日志定案
+
+```
+526:  模式切换：AUTO → ESTOP（/chassis/state 断流：age=4.016s > 4.000s）
+2129: 模式切换：AUTO → ESTOP（/chassis/state 断流：age=4.012s > 4.000s）
+```
+
+完整链条：
+
+1. `/chassis/state` 由 `sil_bridge_agent` 从 Kafka `ego_state` 流发布，存在**秒级空洞**
+2. `chassis_timeout=4.0s`（V0.2.18 放宽值）**余量已耗尽** → `chassis_stale` 触发
+3. `decision_making` 仲裁 `estop_ || chassis_fault || chassis_stale → ESTOP`（**进入当拍生效**）
+4. `auto_mission` 的 `mapping_paused_ = (behavior.mode != "AUTO")` → `publishCruiseCmd(0,0)`
+5. 退出 ESTOP 需 `mode_confirm_ticks=5` 连续 500ms 一致 → 恢复极慢
+
+时间账与日志计数**完全吻合**：
+
+| 区间 | 时长 | 状态 |
+| --- | --- | --- |
+| 1796701065.98 → ...1287.37 | 221s | AUTO |
+| 1796701287.37 → ...1858.15 | **571s** | **ESTOP** |
+| 1796701858.15 → ...2082.05 | 224s | AUTO |
+| 1796702082.05 → ...3115.69 | **1034s** | **ESTOP** |
+
+ESTOP 合计 **1605s**，而 `grep -c '[巡航] 已暂停'` = 532 × 3s 节流 = **1596s**（误差 0.6%）→ **巡航 78% 的时间被掐死**。
+
+已排除的三条：`estop_`（`ros2 topic echo /estop --once` 无输出，且 `模式切换` 从未出现 `/emergency_stop`）、`chassis_fault`（`fault_code: 0`、`vehicle_state: NORMAL`）、`health`（`[建图] 暂停巡航` 无 `；health=CRITICAL` 后缀）。
+
+### 三、QoS 不匹配是放大器（本版真正要修的）
+
+| 角色 | 节点 | QoS |
+| --- | --- | --- |
+| publisher | `sil_bridge_agent` | **RELIABLE** + KEEP_LAST(1) |
+| subscriber | `decision_making` | **BEST_EFFORT** + KEEP_LAST(5)（`SensorDataQoS()`） |
+
+**同一段断流，两个订阅者看到的长度不同**：
+
+| 观察者 | QoS | 看到的最大空洞 |
+| --- | --- | --- |
+| `ros2 topic hz` | 默认 RELIABLE | **2.686s** |
+| `decision_making` | BEST_EFFORT | **4.016s** |
+
+DDS 语义下 **BEST_EFFORT reader 不请求重传**，丢了就永久丢。publisher 明明是 RELIABLE（会重传），但 `decision_making` 用 `SensorDataQoS()` 订阅等于**主动放弃了重传** —— 这就是它看到的空洞比 `hz` 长 1.3s、刚好撞穿 4.0s 阈值的原因。
+
+### 四、改动
+
+1. `decision_making.cpp` `chassis_sub_`：`rclcpp::SensorDataQoS()` → **`rclcpp::QoS(10).reliable()`**，与 publisher 对齐。断流长度应向 2.686s 收敛，离 4.0s 阈值有余量；实车 CAN 100Hz 同样受益，**100ms 制动语义一字不动**。
+2. `decision_making.cpp` `estop_sub_`：同样改 RELIABLE。`command_agent` 与 `auto_mission` 都以 RELIABLE 发布急停信号，BEST_EFFORT 订阅等于**允许急停信号丢包**，属安全语义漏洞，一并修。
+3. **刻意不动 `chassis_timeout=4.0s`**：V0.2.18 已按「实测 max 2.371s × 1.7」放宽过一次；继续放宽属于掩盖问题，先修 QoS。
+4. `hunter_sil_up.sh` 新增 **⑥ SIL 链路断流闸门**：对 `decision_making` 三种 ESTOP 来源（`/chassis/state 断流` / `/emergency_stop` / `底盘故障`）分别计数并给出对应排查命令，命中即点名「车端无责」，同时打出暂停累计时长与最近 6 条 `模式切换`。
+5. 脚本版本头 → **V0.3.0**，用法块与纪律段补 ⑥ 与「车不动先看 ⑥、别先怀疑参数」条目。
+
+### 五、现场用法
+
+```bash
+colcon build --packages-select decision_making && source install/setup.bash
+bash src/hunter_bringup/scripts/hunter_sil_up.sh
+```
+
+预期输出（命中断流时）：
+
+```
+[sil] ⑥ SIL 链路断流自检（decision_making 三种 ESTOP 来源）
+[sil] !    × /chassis/state 断流 2 次 → ESTOP，巡航被掐死
+[sil] !      sil_bridge 从 Kafka ego_state 流发 /chassis/state，秒级空洞会撞穿 chassis_timeout
+[sil] !      （SIL 放宽到 4.0s）→ ESTOP → auto_mission mapping_paused_ → 巡航发零速。
+[sil] !      车端无责：这是 SIL 链路/桥接消费问题，不是巡航参数或航点问题。
+[sil] !      暂停累计 532 次 × 3s 节流 ≈ 1596s 被掐死。
+[sil] !      验证 QoS 丢包假设（V0.3.0 已把 decision_making 的 chassis/estop 订阅改 RELIABLE）：
+[sil] !        ros2 topic hz /chassis/state --qos-profile reliable --window 200 | tail -3
+[sil] !        ros2 topic hz /chassis/state --qos-profile sensor_data --window 200 | tail -3
+```
+
+QoS 假设的独立验证（不改代码即可做）：
+
+```bash
+ros2 topic hz /chassis/state --qos-profile reliable    --window 200 | tail -3
+ros2 topic hz /chassis/state --qos-profile sensor_data --window 200 | tail -3
+```
+
+两者 `max` 差距大 ⇒ BEST_EFFORT 丢包假设成立。
+
+### 六、验收口径
+
+| # | 输出形态 | 判读 |
+| --- | --- | --- |
+| 1 | ⑥ `✓ 三种 ESTOP 来源均未出现` | 最优态：QoS 修复生效，巡航不再被掐死 |
+| 2 | ⑥ `× /chassis/state 断流 N 次` | 本版要根治的场景；看 `暂停累计` 判断被掐死时长 |
+| 3 | ⑥ `× /emergency_stop 急停信号` | 平台指令或障碍物自触发，按提示查 `/estop` 发布者 |
+| 4 | ⑥ `× 底盘故障` | 查 `fault_code` / `vehicle_state` |
+| 5 | `bash -n` + 五态模拟 | 已在本机 Git Bash 跑通（A 断流 / B 急停 / C 底盘故障 / D 干净 / E 日志不存在，stderr 为空） |
+
+### 七、未闭环
+
+1. **C++ 改动本机无法编译验证**（Windows 无 ROS2）：仅做逻辑核对，需车端 `colcon build --packages-select decision_making` 确认。
+2. **QoS 丢包假设未实测**：需跑第五节那两条 `--qos-profile` 对比才能确证。
+3. 若改 RELIABLE 后 ⑥ 仍命中断流，则需转查**桥接消费停顿**（与 V0.2.8 心跳解耦 / V0.2.11 子进程探针 / V0.2.12 订阅线程契约三代修复同域）。
+4. **避障仍盲开**：`[巡航] 目标 … 障碍=1.797e308`（`DBL_MAX`）说明 `nearestObstacleDist()` 无数据，与 V0.2.19 同一未闭环项。
+5. **零位姿 odom 帧**：会话建立时 `sil_bridge` 会发一帧 `x=0.0, y=-0.0, orientation=(0,0,0,1)`，会让 `auto_mission` 把到航点的距离与航向偏差整个算错，而 `cruise_odom_timeout` 只看新鲜度、**抓不到这一帧**。本轮 6 次采样未复现，降级为观察项。
+6. **odom `twist` 全零**：桥接只填 `pose` 不填 `twist`（`/Odometry` 与 `/localization/odom` 的 `twist.linear.x` 均为 `-0.0`），而 `/chassis/state.velocity` 有真值。`auto_mission` 用 `pose` 算距离故巡航本身不受影响，但**任何依赖 odom twist 的下游会永远读到 0**。
+7. **场景速度上限 1.15 m/s < `cruise_max_speed` 1.2**：面板 `速度峰值 2.89 m/s / 上限 1.15 ✗` → `场景脚本 未通过（等级 D）`。峰值 2.89 ≈ 场景 `desired=3.0 m/s` 而非车端 1.2，说明有一段车端未接管、由 CARLA autopilot（`autopilot=True`）自行行驶。
+8. 车是否真动仍未证：需要 ⑥ 打 `✓` 且面板 `自车状态 · 速度` 非零才能收口。
+
+### 八、文档同步
+
+三册版本头升 **V2.53**（基线 V0.3.0）；`Deployment_Guide.md` §9 补 ⑥ 断流闸门与 QoS 判读。
+
+### 九、现场复核（2026-12-08，V0.3.0 **尚未部署**态）
+
+本节记录 V0.3.0 写入仓库后、车端**未重编**时的一轮现场取证，结论是**根因判断成立、但修复尚未生效**。
+
+**① 车端跑的还是旧二进制（最关键）**——两处 `ros2 topic info -v` 均显示 `decision_making` 订阅仍是 BEST_EFFORT：
+
+| 话题 | publisher | `decision_making` 订阅 QoS |
+| --- | --- | --- |
+| `/chassis/state` | `sil_bridge_agent` RELIABLE + KEEP_LAST(1) | **BEST_EFFORT** + KEEP_LAST(5) |
+| `/estop` | `command_agent` / `auto_mission_node` 均 RELIABLE + KEEP_LAST(10) | **BEST_EFFORT** + KEEP_LAST(5) |
+
+⇒ 第四节的两处 C++ 改动**一行都没到车端**。本轮现场仍然命中 `模式切换：AUTO → ESTOP（/chassis/state 断流：age=4.016s > 4.000s）` 与 `age=4.012s` 两次，是**预期内**的（QoS 修复本来就需要 `colcon build`）。
+
+**② 断流本身仍在，且与 QoS 无关地存在**：`ros2 topic hz /chassis/state`（默认 RELIABLE 订阅）average 9.2→6.077Hz、`max 0.251s → 2.686s`。即使改 RELIABLE 后 `decision_making` 看到的空洞向 2.686s 收敛，离 4.0s 阈值也只剩 **1.3s 余量** —— 桥接消费停顿（未闭环第 3 条）仍是必须接着查的。
+
+**③ 时间账复核通过**：`模式切换` 两条 ESTOP 段 = (1796701858.15−1796701287.37) + (1796703115.69−1796702082.05) = **570.78 + 1033.64 = 1604.42s**；`grep -c '[巡航] 已暂停'` = 532 × 3s = **1596s**，误差 0.5%。`grep -c '[建图] 暂停巡航'` = 557（多出的 25 次 ≈ 75s 为建图侧 3s 节流覆盖的启停首尾）。
+
+**④ “车不动”应修正为“AUTO 段能动、78% 的时间被掐死”**——6 次 `/Odometry` 采样（间隔 1s）位置持续变化：
+
+```
+510.1935 / -33.3436 → 510.1213 / -33.1434 → 510.0896 / -33.0294
+→ 510.0628 / -32.9163 → 510.4757 / -32.3259 → 510.6919 / -32.2006
+```
+
+Δy ≈ 1.14m / 5s ≈ **0.23~1.2 m/s 量级**，与 `cruise_max_speed 1.2` 同量级 ⇒ V0.2.21 的速度修复确实生效，车在 AUTO 段是真在跑的；面板 `actual=0.00 m/s` 是 ESTOP 段采样值。
+
+**⑤ 已再次排除的项**：`/estop` 无发布（`ros2 topic echo /estop --once` 无输出）、`fault_code: 0` / `vehicle_state: NORMAL` ⇒ ESTOP 只可能来自 `chassis_stale`，与第二节定案一致。
+
+**下一步只有一件事**：
+
+```bash
+colcon build --packages-select decision_making && source install/setup.bash
+ros2 topic info -v /chassis/state | sed -n '/decision_making/,/Liveliness/p'   # 应看到 Reliability: RELIABLE
+bash src/hunter_bringup/scripts/hunter_sil_up.sh                              # ⑥ 应打 ✓
+```
 
 
