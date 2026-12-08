@@ -189,7 +189,28 @@ void DecisionMaking::arbitrate()
 
   if (mode_ != prev_mode) {
     // 真实切换只落一条（去抖后频率降到「物理事件」级别，不再刷屏）
-    RCLCPP_WARN(get_logger(), "模式切换：%s → %s", prev_mode.c_str(), mode_.c_str());
+    // V0.2.18：带出触发原因与实测 age。此前只有一句「AUTO → ESTOP」，现场无法区分
+    //   是急停、底盘故障还是 /chassis/state 断流，只能靠 ros2 topic hz 反推；
+    //   2026-12-08 那一轮就为这一条多花了一整轮仿真。现在一条日志即定位。
+    if (mode_ == "ESTOP") {
+      const double chassis_age = chassis_received_ ?
+        (now - chassis_stamp_).seconds() : -1.0;
+      if (estop_) {
+        RCLCPP_WARN(get_logger(), "模式切换：%s → ESTOP（/emergency_stop 收到急停信号）",
+                    prev_mode.c_str());
+      } else if (chassis_fault) {
+        RCLCPP_WARN(get_logger(),
+                    "模式切换：%s → ESTOP（底盘故障：fault_code=%d vehicle_state=%s）",
+                    prev_mode.c_str(), static_cast<int>(chassis_state_.fault_code),
+                    chassis_state_.vehicle_state.c_str());
+      } else {
+        RCLCPP_WARN(get_logger(),
+                    "模式切换：%s → ESTOP（/chassis/state 断流：age=%.3fs > %.3fs）",
+                    prev_mode.c_str(), chassis_age, chassis_timeout_);
+      }
+    } else {
+      RCLCPP_WARN(get_logger(), "模式切换：%s → %s", prev_mode.c_str(), mode_.c_str());
+    }
   } else if (new_mode != mode_) {
     // 未达确认拍数：限频输出候选，既能看出「正在抖」又不淹没日志
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,

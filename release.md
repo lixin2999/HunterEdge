@@ -6047,4 +6047,76 @@ const auto content = line.substr(line.find_first_not_of(" \t") == std::string::n
 
 三册版本头升 **V2.47**（基线 V0.2.17），仅在版本头指向本条目；本章节（V0.2.14/V0.2.15/V0.2.16）的现场口径不变。
 
+---
+
+## V0.2.18（Date：2026-12-08）
+
+**主题：`chassis_timeout` 0.5s 被 2.371s 断流打穿——SIL「巡航已发起但全程零速」的真因**
+
+### 一、现象与定性（2026-12-08 09:17 现场）
+
+V0.2.17 的崩溃修复验收通过：③ **第 1 次**就 `success=True`，④ `average rate: 20.001`，日志有 `[巡航] 热重载成功，共 8 个航点`。
+
+但车没动——三处证据同向：
+
+- 面板：`线性 0.00 m/s`、位移 `0.03 m`、评估 `未达标（零速）/ 最大无变化距离 0.03 m / 要求 ≥ 2.45×`；
+- 仿真端自检：`scenario_ego_speed_stuck: desired=0.0 m/s actual=0.00 m/s ... 已持续 15s`；
+- 车端日志：`grep -c '暂停巡航'` = **132**，且 `[巡航] 已暂停（遥控接管或系统异常），停车等待中` 与之成对出现。
+
+即：`cruise_active_=true` 生效、`/cmd_vel` 20Hz 稳定，但每一拍都走进「停车」分支。
+
+### 二、根因
+
+`/chassis/state` 在 SIL 下由 sil_bridge 从 Kafka `ego_state` 流发布，实测（`ros2 topic hz /chassis/state`）：
+
+```
+average rate: 5.4 → 8.4 Hz
+min: 0.051s   max: 2.371s   std dev: 0.10~0.28
+```
+
+decision_making 的模式日志把它坐实为**严格 10s 周期**：
+
+```
+707.745  AUTO  ──7.8s──  715.545 ESTOP  ──2.3s──  717.845 AUTO …（周期 10.0s，误差 <0.1s）
+```
+
+ESTOP 段宽度（2.3s）与 hz 的 `max`（2.371s）完全一致。而 V0.2.13 为 SIL 定的 `chassis_timeout` 是 **0.5s**：
+
+```
+2.371s > 0.5s ⇒ chassis_stale ⇒ 当拍进 ESTOP ⇒ auto_mission `pause = (mode != AUTO)` ⇒ 停车
+```
+
+进 ESTOP 是当拍生效（去抖只钝化退出），所以每 10s 里有 2.3s 停在 ESTOP，恢复 AUTO 后继续停车等待→再被打回，循环 132 次。
+
+同一空洞还会打穿另外两道闸（同源发布，同一断流）：
+
+- `cruise_odom_timeout`（默认 1.0s）—— `/Odometry` 与 `/chassis/state` 在 `_publish_ego_state` 同一回调里发出；
+- `perception_timeout`（默认 2.0s）—— `/perception/fused_objects` 走同一条 Kafka 链路。
+
+### 三、改动
+
+1. `src/hunter_bringup/launch/hunter_sil.launch.py`（仅 SIL 口径，实车路径不经本文件）：
+   - `chassis_timeout`：`0.5` → **`4.0`**（≈1.7× 实测 max 2.371s），`mode_confirm_ticks` 仍为 `5`；
+   - auto_mission 新增字面量 `{'cruise_odom_timeout': 4.0}`、`{'perception_timeout': 4.0}`。
+2. `src/decision_making/src/decision_making.cpp`：`模式切换` 日志带出原因——`/emergency_stop 收到急停信号` / `底盘故障（fault_code/vehicle_state）` / `/chassis/state 断流：age=%.3fs > %.3fs`。此前只有 `AUTO → ESTOP`，本轮为这一条多花了一整轮仿真才反推出是断流。
+
+### 四、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | `grep -c '暂停巡航'` | 应降到个位数；`模式切换` 不再按 10s 周期出现 |
+| 2 | 面板 `线性 m/s` | 非零，且在航点间持续（不再是 0.00） |
+| 3 | 仿真端 | 不再出现 `scenario_ego_speed_stuck`；评估位移 ≥ 2.45× |
+| 4 | 若仍有 `模式切换 → ESTOP` | 新日志会直接写明 `断流 age=…s > …s`，据此判断是否还要再放宽 |
+
+重编：`colcon build --symlink-install --packages-select decision_making hunter_bringup`。
+
+### 五、未闭环（已知限制）
+
+那 **2.3s 断流本身**尚未消除：它是 Kafka `ego_state` 在车端的到达空洞（`/chassis/state` 实测仅 5.4~8.4Hz，而仿真端标称 20Hz），落在 sil_bridge 的消费链路上，不是本版改动范围。当前用阈值兜住（4.0s），车会按航点走通；若后续要提平顺性，下一步取证方向是 `grep 'SIL 传感器注入断流\|巡检' /tmp/hunter_sil_up.log`，确认断流是否与 `watchdog_ms=500` 触发的 `_request_rediscover`（子进程探针 fork）同周期。
+
+### 六、文档同步
+
+三册版本头升 **V2.48**（基线 V0.2.18），仅在版本头指向本条目；本章节（V0.2.14~V0.2.17）的现场口径不变。
+
 
