@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.0）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.3）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -28,6 +28,14 @@
 #   触发参数热重载（热重载现在会一并读回 cruise_*），追不上才判定为可执行体未更新。
 #   V0.3.0 再加一道 ⑥：日志里出现「AUTO → ESTOP（/chassis/state 断流」就直接点名
 #   SIL 链路 ego_state 断流（车端无责），不必等跑完 218s 才发现白跑。
+#   V0.3.1 把 ⑥ 抽成函数，并在「起栈后首判」之外增加「整轮结束终判」与「中断收尾」两次：
+#   原版只在起栈后 ~15s 判一次，而断流多发生在起栈 3~4 分钟后（实测 219s），必然假阴性。
+#   V0.3.2 再给 ⑥ 加一档「收尾断流」：断流起点落在整轮最后几秒、且此后无 ESTOP → AUTO
+#   恢复时判为仿真端收尾停写 ego_state（打 △、不算「巡航被掐死」）——2026-12-08 实测
+#   那一轮的断流窗口正是整轮最后 4.1s。同时更正 V0.3.1 写错的时间窗取证命令（$2 → $6）。
+#   V0.3.3 按时间窗取证结果把「收尾断流」升级为**仿真端整体停写（四流同停，已定性）**，
+#   并新增「绑到已停写旧轮 / 会话已断」分档；同时**撤回 V0.3.1 第五节与 V0.3.2 第三节**
+#   （那两条判读建立在未转义方括号的 grep 上，恒不命中，见纪律段）。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -43,6 +51,11 @@
 #   HUNTER_SIL_AUTO_ARM      1=自动发起巡航（默认），0=不发起
 #   HUNTER_SIL_EXTRA_ARGS    追加给 ros2 launch 的参数串（现场应急）
 #   HUNTER_SIL_WAYPOINTS     ⑤ 自检读取的活动 yaml（默认 /etc/hunter/sil_waypoints.yaml）
+#   GATE6_TAIL_GRACE_S       ⑥ 判「收尾断流」的窗口（默认 6s）：末次断流起点距此刻 ≤ 该值
+#                            且此后无 ESTOP → AUTO 恢复 ⇒ 打 △ 不打 ×（V0.3.2）
+#   GATE6_NOSESSION_AGE_S    ⑥ 判「绑到已停写旧轮」的传感器 age 阈值（默认 60s）：
+#                            日志有 `SIL 链路：无会话` 且末条 `传感器 age=…ms` 折算 > 该值
+#                            ⇒ 打 ×「本轮白跑」，优先于一切断流分档（V0.3.3）
 #
 # ⚠ 纪律
 #   · **先起仿真、确认当轮 carla.{sim_id}.edge_sensor 已创建，再跑本脚本**。
@@ -70,6 +83,35 @@
 #     decision_making 判 chassis_stale（age > chassis_timeout）→ ESTOP → auto_mission
 #     的 mapping_paused_ 置位 → 巡航发零速。ESTOP 段 571s+1034s=1605s，与 532 次
 #     「[巡航] 已暂停」×3s 节流完全吻合。⑥ 一旦命中就直接点名，车端无责。
+#   · **⑥ 打 ✓ 不等于整轮没断流**（V0.3.1）：V0.3.0 的 ⑥ 紧跟 ⑤ 执行，从 ② 会话建立到
+#     ⑥ 只有 ARM_DELAY 2s + 服务调用 + ③a ≤5s + ④ 4s + ⑤ ≈ 15s 的采样窗口；而断流
+#     实测发生在起栈后 **219s**（整轮 218.6s 收尾那一刻）。2026-12-08 现场就打了
+#     「✓ 三种 ESTOP 来源均未出现」，随后整轮结束才断流 —— 假阴性。本版 ⑥ 全程判三次。
+#   · **QoS 不是断流根因**（V0.3.1 更正）：V0.3.0 假设「BEST_EFFORT reader 不请求重传，
+#     改 RELIABLE 后空洞向 2.686s 收敛」。实测 V0.2.21（BEST_EFFORT）age=4.016s/4.012s
+#     → V0.3.0（RELIABLE）age=**4.085s**，改完没有变小 ⇒ **不是 BEST_EFFORT 丢包**，
+#     V0.3.0 release.md 第三节「QoS 放大器」结论据此作废。
+#     ⚠ `ros2 topic hz` 不支持 `--qos-profile`（实测 unrecognized arguments），
+#     V0.3.0 写进 ⑥ 的那两条验证命令是废命令，本版已换成 age 对比口径。
+#   · **断流先分「运行期」与「收尾」**（V0.3.2；V0.3.3 已定性）：2026-12-08 那轮断流
+#     age=4.085s，起点 = 621.686 − 4.085 = 617.601，AUTO 段总长 219.0s（面板整轮 218.6s）
+#     ⇒ 断流窗口**就是整轮最后 4.1s**，此后日志再无 `ESTOP → AUTO`。V0.3.3 时间窗取证
+#     已坐实：同一窗口内 `点云数据超时` / `彩色图像超时` / `FAST-LIO2 /Odometry 超时` 与
+#     `/chassis/state 断流` **同时**出现，四条流最后到达时刻集中在 617.60~618.03（0.4s 内）
+#     ⇒ **仿真端整体停写**（CARLA 停 tick / edge link 关闭），V0.3.1 第二节「空洞来自桥接
+#     消费停顿」据此**彻底否定**（不再是待取证）。
+#   · ⚠ **取证 grep 必须转义方括号**（V0.3.3；V0.3.1/V0.3.2 的判读就栽在这）：
+#     `grep -c '[巡航] 已暂停'` 在 BRE 下 `[巡航]` 是 bracket expression（匹配「巡」**或**
+#     「航」单字符），而日志文本是 `[巡航] 已暂停`（「巡」后是「航」、「航」后是 `]`）
+#     ⇒ **恒不命中**。V0.3.1 据此得出「`[巡航] 目标` 0 条 ⇒ 巡航 219s 全卡早退分支」、
+#     V0.3.2 据此得出「`[巡航] 已暂停` 0 条 ⇒ 病根不是 ESTOP」——**两条都是假结论，已撤回**。
+#     正确写法：`grep -cF '[巡航] 已暂停'` 或 `grep -cE '\[巡航\] 已暂停'`；
+#     本脚本内部一律用 `grep -c '\[巡航\] 已暂停'`（已转义）。
+#   · **「车不动」先分「仿真端还活着吗」**（V0.3.3）：① ⑥ 打 ×「绑到已停写旧轮」
+#     （`SIL 链路：无会话` + `传感器 age` 巨大且零增长）⇒ 本轮白跑，先重起仿真；
+#     ② ⑥ 打 △「仿真端整体停写」（四流同停）⇒ 仿真端收尾/断流，车端无责；
+#     ③ ⑥ 打 ×「运行期断流」⇒ 才去查桥接消费。
+#     **不要再用「`[巡航] 已暂停` 0 条」当判据**（见上一条，那条 grep 恒为 0）。
 #   · 本脚本不新增任何 ROS 话题/服务/消息：只 tail 日志认锚点 + 调既有服务。
 #   · 本文件必须 LF 行尾（Windows 新建需字节级确认，否则 Linux 报 exit 127）。
 set -uo pipefail
@@ -222,6 +264,187 @@ else
   log "⓪ --no-wait-round：跳过当轮主题闸门"
 fi
 
+# ---- ⑥ SIL 链路断流闸门（V0.3.0 引入；V0.3.1 抽成函数 + 全程判三次；V0.3.2 加「收尾断流」分档）----
+# 2026-12-08 现场定案：车不动 78% 的时间不是车端问题，而是
+#   /chassis/state（sil_bridge 从 Kafka ego_state 流发布）出现秒级空洞 →
+#   decision_making 判 chassis_stale（age > chassis_timeout）→ ESTOP →
+#   auto_mission 的 mapping_paused_ 置位 → 巡航发零速。
+#   ESTOP 段 571s + 1034s = 1605s，与 532 次「[巡航] 已暂停」×3s 完全吻合。
+# ⚠ V0.3.1 更正两处（2026-12-08 现场复核）：
+#   (1) **原版只在起栈后 ~15s 判一次，必然假阴性**。实测断流发生在起栈后 219s，
+#       而脚本从 ② 会话建立到 ⑥ 只有 ARM_DELAY 2s + 服务调用 + ③a ≤5s + ④ 4s + ⑤ ≈ 15s，
+#       于是 ⑥ 永远打「✓ 三种 ESTOP 来源均未出现」——那一轮确实打了 ✓，整轮结束才断流。
+#       本版把 ⑥ 抽成函数：起栈后首判 + 整轮正常结束终判 + Ctrl+C 中断收尾，共三次。
+#   (2) **V0.3.0 写进 warn 的两条 `ros2 topic hz --qos-profile reliable|sensor_data`
+#       是废命令**：`ros2 topic hz` 不支持 `--qos-profile`（实测报 unrecognized arguments）。
+#       正确口径是直接比对本节点自己打的 `age=…s`：它就是 RELIABLE 视角的最大空洞。
+#       V0.2.21（BEST_EFFORT）4.016s/4.012s → V0.3.0（RELIABLE）**4.085s**，
+#       **改 QoS 后 age 没有变小** ⇒ V0.3.0 release.md 第三节「QoS 放大器」结论据此作废。
+# ⚠ V0.3.2 再更正两处（同一轮数据复算）：
+#   (3) **那一轮的断流起点落在整轮最后 4.1s，且之后再无恢复**：621.686 − 4.085 = 617.601，
+#       AUTO 段总长 219.0s（面板整轮 218.6s）⇒ 断流窗口就是整轮最后那 4 秒，此后日志
+#       再无 `ESTOP → AUTO`。运行期随机停顿恰好落在收尾且不恢复，形态更像**仿真端收尾
+#       停写 ego_state**（CARLA 停 tick / edge link 关闭），而不是桥接消费卡死（后者会
+#       恢复、会打 SIL 链路异常心跳）。⇒ V0.3.1 第二节「空洞来自桥接消费停顿」降级为
+#       **待取证**，本函数新增「收尾断流」分档（△），不再把它报成「巡航被掐死」。
+#       判据：末次断流起点（时间戳 − age）距「此刻」≤ GATE6_TAIL_GRACE_S（默认 6s）
+#             **且** 该断流行之后没有任何 `模式切换：ESTOP → AUTO` 恢复行。
+#   (4) **V0.3.1 写进 warn 的 `awk -F'[][]' '$2>T-5 && $2<T+5'` 取错了字段**：ROS2 日志形如
+#       `[node-pid] [WARN] [1796704621.685507449] [node]: …`，按 `[`/`]` 切分后时间戳在
+#       **$6**（$2 是节点名、$4 是级别），原命令恒不命中。本版改用
+#       `grep -oE '\[[0-9]{10}\.[0-9]+\]'` 提时间戳，稳于前缀变化。
+# ⚠ V0.3.3 再更正三处（时间窗取证回来后）：
+#   (5) **「收尾断流」升级为「仿真端整体停写」（四流同停，已定性）**：`awk T±5s` 实测同一窗口内
+#       `点云数据超时` / `彩色图像超时` / `FAST-LIO2 /Odometry 超时` 与 `/chassis/state 断流`
+#       **同时**出现，四条流最后到达时刻集中在 617.60~618.03（0.4s 内）⇒ 同源同停。
+#       ⇒ (3) 里「V0.3.1 第二节降级为待取证」改为**彻底否定**。
+#   (6) **新增「绑到已停写旧轮 / 会话已断」分档（×，最高优先）**：日志有 `SIL 链路：无会话`
+#       且末条 `传感器 age=…ms` 折算 > GATE6_NOSESSION_AGE_S（默认 60s）⇒ 一帧新传感器都没有，
+#       仿真端本轮早已结束、桥接锁在已停写的历史轮上，**本轮白跑**。
+#       2026-12-08 15:27–15:32 实测：`可见 33 轮` 冻结、订阅锁在 sim-20261208043315、
+#       传感器 age 10210s→10510s 线性增长、`/Odometry` 与 `/perception/fused_objects` 双零帧。
+#   (7) **撤回 V0.3.1 第五节与 V0.3.2 第三节**（「`[巡航] 目标` 0 条 ⇒ 卡早退分支」「`[巡航]
+#       已暂停` 0 条 ⇒ 病根不是 ESTOP」）：那两条用的 `grep -c '[巡航] …'` 未转义方括号，
+#       在 BRE 下 `[巡航]` 是 bracket expression，**恒不命中**。实测日志里两条都有
+#       （`[巡航] 目标[1/8] 距离=83.84m v=1.20`、`[巡航] 已暂停` 3s 节流成对刷）。
+#   本函数必须在 INT/TERM trap 之前定义（trap 里要调它）。
+gate6_link_check() {
+  local tag="${1:-未定时刻}"
+  local tail_grace="${GATE6_TAIL_GRACE_S:-6}"
+  local nosess_thr="${GATE6_NOSESSION_AGE_S:-60}"
+  local n_stall n_estop n_fault n_paused
+  local last_stall_ln last_stall_line last_stall_ts last_stall_age n_recover
+  local now_ts tail_gap is_tail
+  local n_lidar_to n_vision_to n_odom_to n_nosession all_stop dead_round
+  local sensor_age_ms sensor_age_s
+  n_stall="$(grep -c 'ESTOP（/chassis/state 断流' "$LOG_FILE" 2>/dev/null || true)"
+  n_estop="$(grep -c 'ESTOP（/emergency_stop 收到急停信号' "$LOG_FILE" 2>/dev/null || true)"
+  n_fault="$(grep -c 'ESTOP（底盘故障' "$LOG_FILE" 2>/dev/null || true)"
+  n_paused="$(grep -c '\[巡航\] 已暂停' "$LOG_FILE" 2>/dev/null || true)"
+  : "${n_stall:=0}" "${n_estop:=0}" "${n_fault:=0}" "${n_paused:=0}"
+
+  # V0.3.3：四流同停判据（仿真端整体停写）+ 无会话 / 传感器 age（绑到已停写旧轮）
+  # ⚠ 方括号必须转义：grep -c '[巡航] 已暂停' 在 BRE 下 [巡航] 是字符类，恒不命中。
+  n_lidar_to="$(grep -c '点云数据超时' "$LOG_FILE" 2>/dev/null || true)"
+  n_vision_to="$(grep -c '彩色图像超时' "$LOG_FILE" 2>/dev/null || true)"
+  n_odom_to="$(grep -c 'FAST-LIO2 /Odometry 超时' "$LOG_FILE" 2>/dev/null || true)"
+  n_nosession="$(grep -c 'SIL 链路：无会话' "$LOG_FILE" 2>/dev/null || true)"
+  : "${n_lidar_to:=0}" "${n_vision_to:=0}" "${n_odom_to:=0}" "${n_nosession:=0}"
+  all_stop=0; dead_round=0; sensor_age_ms=""; sensor_age_s=""
+  if [ "$n_stall" -gt 0 ] && [ "$n_lidar_to" -gt 0 ] \
+     && [ "$n_vision_to" -gt 0 ] && [ "$n_odom_to" -gt 0 ]; then
+    all_stop=1
+  fi
+  sensor_age_ms="$(grep -oE '传感器 age=[0-9.]+ms' "$LOG_FILE" 2>/dev/null \
+    | tail -n 1 | grep -oE '[0-9.]+' | head -n 1)"
+  if [ -n "${sensor_age_ms:-}" ]; then
+    sensor_age_s="$(awk -v ms="$sensor_age_ms" 'BEGIN{ printf "%.1f", ms/1000 }')"
+    if [ "$n_nosession" -gt 0 ] \
+       && awk -v s="$sensor_age_s" -v t="$nosess_thr" 'BEGIN{ exit !(s > t) }'; then
+      dead_round=1
+    fi
+  fi
+
+  # V0.3.2：末次断流的时刻 / age / 之后是否恢复 —— 用于区分「运行期断流」与「收尾断流」
+  last_stall_ln=""; last_stall_line=""; last_stall_ts=""; last_stall_age=""
+  n_recover=0; is_tail=0; tail_gap=""
+  last_stall_ln="$(grep -n 'ESTOP（/chassis/state 断流' "$LOG_FILE" 2>/dev/null \
+    | tail -n 1 | cut -d: -f1)"
+  if [ -n "${last_stall_ln:-}" ]; then
+    last_stall_line="$(sed -n "${last_stall_ln}p" "$LOG_FILE" 2>/dev/null || true)"
+    last_stall_ts="$(printf '%s\n' "$last_stall_line" \
+      | grep -oE '\[[0-9]{10}\.[0-9]+\]' | head -n 1 | tr -d '[]')"
+    last_stall_age="$(printf '%s\n' "$last_stall_line" \
+      | grep -oE 'age=[0-9.]+' | head -n 1 | cut -d= -f2)"
+    n_recover="$(awk -v ln="$last_stall_ln" \
+      'NR>ln && /模式切换：ESTOP → AUTO/{c++} END{print c+0}' "$LOG_FILE" 2>/dev/null || true)"
+    : "${n_recover:=0}"
+  fi
+  now_ts="$(date +%s.%N 2>/dev/null || true)"
+  if [ -n "${last_stall_ts:-}" ] && [ -n "${last_stall_age:-}" ] && [ -n "${now_ts:-}" ]; then
+    is_tail="$(awk -v now="$now_ts" -v t="$last_stall_ts" -v a="$last_stall_age" \
+      -v g="$tail_grace" 'BEGIN{ s=t-a; if ((now-s) <= g) print 1; else print 0 }')"
+    tail_gap="$(awk -v now="$now_ts" -v t="$last_stall_ts" -v a="$last_stall_age" \
+      'BEGIN{ printf "%.1f", (now-(t-a)) }')"
+  fi
+
+  log "⑥ SIL 链路断流自检（decision_making 三种 ESTOP 来源）［${tag}］"
+  log "   ESTOP 计数：/chassis/state 断流 ${n_stall}｜急停 ${n_estop}｜底盘故障 ${n_fault}｜[巡航] 已暂停 ${n_paused}"
+  log "   同停取证：点云超时 ${n_lidar_to}｜图像超时 ${n_vision_to}｜/Odometry 超时 ${n_odom_to}｜SIL 无会话 ${n_nosession}｜传感器 age ${sensor_age_s:-（无）}s"
+  if [ "$dead_round" = "1" ]; then
+    warn "   × **绑到已停写的旧轮 / 仿真端早已停写** —— 本轮白跑，车端无责"
+    warn "     桥接 ${n_nosession} 次打「SIL 链路：无会话」，末条传感器 age=${sensor_age_s}s（阈值 ${nosess_thr}s），"
+    warn "     age 随墙钟线性增长 ⇒ **一帧新传感器都没有**（/Odometry 与 /perception/fused_objects 实测零帧）。"
+    warn "     形态：仿真端本轮早已结束（或压根没起），桥接锁在已停写的历史轮上等 boot 帧；"
+    warn "     车端 auto_mission 因 /chassis/state 与 /Odometry 双断进 ESTOP，每 3s 刷「[巡航] 已暂停」空转。"
+    warn "     ⚠ 这不是 ESTOP 掐死、不是巡航早退分支、不是 QoS 丢包、更不是 chassis_timeout 太紧。"
+    warn "     处置：先在仿真侧重起当轮实例（确认 carla.<当轮 sim_id>.edge_sensor 已创建且在写），"
+    warn "     再重跑本脚本；⓪ 闸门对「只有超龄旧轮可见」只告警不阻断（--max-age ${ROUND_MAX_AGE}s）。"
+    warn "     取证："
+    warn "       grep -nE 'SIL 链路|SIL 发现心跳|SIL 元数据|轮次待换' $LOG_FILE | tail -30"
+    warn "       grep -oE '可见 [0-9]+ 轮' $LOG_FILE | tail -3      # 可见轮次冻结 = 没新轮"
+    warn "       grep -oE '订阅=carla\.[^,]*' $LOG_FILE | tail -1    # 订阅锁在哪个 sim_id"
+    warn "       ros2 topic hz /Odometry --window 50 | tail -2"
+    warn "       ros2 topic hz /perception/fused_objects --window 50 | tail -2"
+    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+  elif [ "$n_stall" -gt 0 ] && [ "$all_stop" = "1" ]; then
+    warn "   △ /chassis/state **仿真端整体停写** ${n_stall} 次（四流同停，已定性）—— 不算桥接故障"
+    warn "     末次断流：T=${last_stall_ts:-（取不到）} age=${last_stall_age:-（取不到）}s"
+    warn "     同一时间窗内四条流**同时**报超时：点云 ${n_lidar_to} 次 / 图像 ${n_vision_to} 次 /"
+    warn "     /Odometry ${n_odom_to} 次 / /chassis/state ${n_stall} 次 ⇒ 最后到达时刻相差 <1s，**同源同停**。"
+    warn "     定性：**仿真端停写**（CARLA 停 tick / edge link 关闭 / 本轮仿真已结束），"
+    warn "     不是桥接单条流消费停顿、不是 QoS 丢包。⇒ V0.3.1 第二节「空洞来自桥接消费停顿」"
+    warn "     据此**彻底否定**（V0.3.2 曾降级为「待取证」，V0.3.3 已定性）。"
+    warn "     巡航是否真被掐死看另一条：暂停累计 ${n_paused} 次 × 3s 节流 ≈ $((n_paused * 3))s。"
+    warn "     ⚠ 别再用未转义的 grep -c '[巡航] 已暂停' 数这条（BRE 字符类，恒不命中）。"
+    warn "     时间窗复核（把 T=${last_stall_ts:-1796704621.686} 代入）："
+    warn "       awk -F'[][]' -v T=\"\${T}\" '\$6>T-5 && \$6<T+5' $LOG_FILE | head -40"
+    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+  elif [ "$n_stall" -gt 0 ] && [ "$is_tail" = "1" ] && [ "$n_recover" -eq 0 ]; then
+    warn "   △ /chassis/state **收尾断流** ${n_stall} 次 —— 不算「巡航被掐死」"
+    warn "     末次断流：T=${last_stall_ts:-（取不到）} age=${last_stall_age:-（取不到）}s；"
+    warn "     断流起点距此刻仅 ${tail_gap:-?}s（≤ ${tail_grace}s 收尾窗），且此后无 ESTOP → AUTO 恢复。"
+    warn "     形态：断流窗口落在整轮最后几秒、之后整轮直接结束 ⇒ 更像**仿真端收尾停写 ego_state**"
+    warn "     （CARLA 停 tick / edge link 关闭），而不是桥接消费随机停顿（后者会恢复、会打 SIL 链路异常心跳）。"
+    warn "     ⚠ 本档未命中「四流同停」（点云 ${n_lidar_to} / 图像 ${n_vision_to} / /Odometry ${n_odom_to}），"
+    warn "     形态**尚未定性**：跑下面时间窗日志确认是否也四流同停（同停即升为「仿真端整体停写」）。"
+    warn "     巡航是否真被掐死看另一条：暂停累计 ${n_paused} 次 × 3s 节流 ≈ $((n_paused * 3))s。"
+    warn "     取证收尾形态（把 T=${last_stall_ts:-1796704621.686} 代入）："
+    warn "       awk -F'[][]' -v T=\"\${T}\" '\$6>T-5 && \$6<T+5' $LOG_FILE | head -40"
+    warn "       grep -oE '\\[[0-9]{10}\\.[0-9]+\\]' $LOG_FILE | tr -d '[]' | tail -1   # 日志最后时刻"
+    warn "       grep -nE 'SIL 链路|SIL 发现心跳|SIL 元数据|轮次待换|会话结束|断流|watchdog' $LOG_FILE | tail -40"
+    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+  elif [ "$n_stall" -gt 0 ]; then
+    warn "   × /chassis/state 运行期断流 ${n_stall} 次 → ESTOP，巡航被掐死"
+    warn "     sil_bridge 从 Kafka ego_state 流发 /chassis/state，秒级空洞会撞穿 chassis_timeout"
+    warn "     （SIL 放宽到 4.0s）→ ESTOP → auto_mission mapping_paused_ → 巡航发零速。"
+    warn "     车端无责：这是 SIL 链路/桥接消费问题，不是巡航参数或航点问题。"
+    warn "     暂停累计 ${n_paused} 次 × 3s 节流 ≈ $((n_paused * 3))s 被掐死。"
+    warn "     空洞口径（V0.3.1 更正：ros2 topic hz 不支持 --qos-profile，原两条命令跑不通）："
+    warn "       本节点打的 age=…s 就是 RELIABLE 视角的最大空洞，直接与上一轮 BEST_EFFORT 的 age 比。"
+    warn "       V0.2.21（BEST_EFFORT）4.016s/4.012s → V0.3.0（RELIABLE）4.085s：改 QoS 无改善，"
+    warn "       ⇒ 不是 BEST_EFFORT 丢包。V0.3.3 已用时间窗日志把 2026-12-08 那轮定性为"
+    warn "         **仿真端整体停写**（四流同停）；若本档出现且未见同停（点云 ${n_lidar_to} /"
+    warn "         图像 ${n_vision_to} / /Odometry ${n_odom_to}），才继续按「桥接消费停顿」方向查。"
+    warn "     取证桥接停顿（把断流那行的时间戳记为 T=${last_stall_ts:-?}）："
+    warn "       grep -nE 'SIL 链路|SIL 发现心跳|SIL 元数据|watchdog|巡检' $LOG_FILE | tail -30"
+    warn "       # 时间窗（V0.3.2 更正：awk -F'[][]' 下时间戳是 \$6，不是 \$2）："
+    warn "       awk -F'[][]' -v T=\"\${T}\" '\$6>T-5 && \$6<T+5' $LOG_FILE | head -40"
+    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+  elif [ "$n_estop" -gt 0 ]; then
+    warn "   × /emergency_stop 急停信号 ${n_estop} 次 → ESTOP"
+    warn "     发布者只可能是 command_agent（平台指令）或 auto_mission（障碍物自触发）："
+    warn "       ros2 topic info -v /estop ; ros2 topic echo /estop --once"
+    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+  elif [ "$n_fault" -gt 0 ]; then
+    warn "   × 底盘故障 ${n_fault} 次 → ESTOP"
+    warn "     ros2 topic echo /chassis/state --once   # 看 fault_code 与 vehicle_state"
+    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+  else
+    log "   ✓ 三种 ESTOP 来源均未出现：/chassis/state 未断流（**仅截至「${tag}」时刻**）"
+  fi
+}
+
 # ---- ① 起栈（后台，日志进文件；本脚本负责编排与收尾）----
 # shellcheck disable=SC2086
 ros2 launch hunter_bringup hunter_sil.launch.py ${HUNTER_SIL_EXTRA_ARGS:-} \
@@ -260,7 +483,7 @@ cleanup() {
 # V0.2.14：失败退出（die）也必须收尾——旧版 ② 超时直接 exit，把 ros2 launch 与其
 # sil_bridge 留成孤儿，下一轮必然被它抢占分区（就是上面 ⓪a 那段根因）。
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'gate6_link_check "中断收尾"; exit 130' INT TERM
 
 sleep 3
 kill -0 "$LAUNCH_PID" 2>/dev/null || { tail -n 40 "$LOG_FILE"; die "ros2 launch 启动即退出（上面是日志尾部）" ; }
@@ -470,47 +693,8 @@ if [ "$do_arm" -eq 1 ] && [ -n "${node_speed:-}" ]; then
   fi
 fi
 
-# ---- ⑥ SIL 链路 ego_state 断流闸门（V0.3.0）----
-# 2026-12-08 现场定案：车不动 78% 的时间不是车端问题，而是
-#   /chassis/state（sil_bridge 从 Kafka ego_state 流发布）出现秒级空洞 →
-#   decision_making 判 chassis_stale（age > chassis_timeout）→ ESTOP →
-#   auto_mission 的 mapping_paused_ 置位 → 巡航发零速。
-#   ESTOP 段 571s + 1034s = 1605s，与 532 次「[巡航] 已暂停」×3s 完全吻合。
-# 本步只要在日志里看到这一句就直接点名，不必等跑完一整轮才发现白跑。
-# ⚠ 同一段断流两个订阅者看到的长度不同：`ros2 topic hz`（默认 RELIABLE）看到
-#   max 2.686s，decision_making 原为 BEST_EFFORT（SensorDataQoS）看到 age 4.016s，
-#   刚好撞穿 4.0s 阈值。V0.3.0 已把它的 chassis/estop 订阅改 RELIABLE，
-#   理论上断流会向 2.686s 收敛、离 4.0s 阈值有余量；若仍命中就要查桥接消费停顿。
-n_stall="$(grep -c 'ESTOP（/chassis/state 断流' "$LOG_FILE" 2>/dev/null || true)"
-n_estop="$(grep -c 'ESTOP（/emergency_stop 收到急停信号' "$LOG_FILE" 2>/dev/null || true)"
-n_fault="$(grep -c 'ESTOP（底盘故障' "$LOG_FILE" 2>/dev/null || true)"
-n_paused="$(grep -c '\[巡航\] 已暂停' "$LOG_FILE" 2>/dev/null || true)"
-: "${n_stall:=0}" "${n_estop:=0}" "${n_fault:=0}" "${n_paused:=0}"
-
-log "⑥ SIL 链路断流自检（decision_making 三种 ESTOP 来源）"
-if [ "$n_stall" -gt 0 ]; then
-  warn "   × /chassis/state 断流 ${n_stall} 次 → ESTOP，巡航被掐死"
-  warn "     sil_bridge 从 Kafka ego_state 流发 /chassis/state，秒级空洞会撞穿 chassis_timeout"
-  warn "     （SIL 放宽到 4.0s）→ ESTOP → auto_mission mapping_paused_ → 巡航发零速。"
-  warn "     车端无责：这是 SIL 链路/桥接消费问题，不是巡航参数或航点问题。"
-  warn "     暂停累计 ${n_paused} 次 × 3s 节流 ≈ $((n_paused * 3))s 被掐死。"
-  warn "     验证 QoS 丢包假设（V0.3.0 已把 decision_making 的 chassis/estop 订阅改 RELIABLE）："
-  warn "       ros2 topic hz /chassis/state --qos-profile reliable --window 200 | tail -3"
-  warn "       ros2 topic hz /chassis/state --qos-profile sensor_data --window 200 | tail -3"
-  warn "     两者 max 差距大 ⇒ BEST_EFFORT 丢包；若改 RELIABLE 后仍命中，需查桥接消费停顿。"
-  grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
-elif [ "$n_estop" -gt 0 ]; then
-  warn "   × /emergency_stop 急停信号 ${n_estop} 次 → ESTOP"
-  warn "     发布者只可能是 command_agent（平台指令）或 auto_mission（障碍物自触发）："
-  warn "       ros2 topic info -v /estop ; ros2 topic echo /estop --once"
-  grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
-elif [ "$n_fault" -gt 0 ]; then
-  warn "   × 底盘故障 ${n_fault} 次 → ESTOP"
-  warn "     ros2 topic echo /chassis/state --once   # 看 fault_code 与 vehicle_state"
-  grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
-else
-  log "   ✓ 三种 ESTOP 来源均未出现：/chassis/state 未断流"
-fi
+# ---- ⑥ 起栈后首判（整轮正常结束与 Ctrl+C 中断收尾还会各判一次，见 gate6_link_check）----
+gate6_link_check "起栈后首判"
 
 log "════ 编排完成：栈由本脚本托管（日志见 $LOG_FILE，Ctrl+C 优雅退出）════"
 log "后续手动命令："
@@ -521,5 +705,7 @@ log "  跟踪日志      tail -f $LOG_FILE"
 wait "$LAUNCH_PID"
 rc=$?
 trap - INT TERM
+# V0.3.1：整轮正常结束后再判一次 ⑥——原版只在起栈后 ~15s 判，断流多发生在 3~4 分钟后。
+gate6_link_check "整轮结束终判"
 log "ros2 launch 已退出（rc=$rc）"
 exit "$rc"
