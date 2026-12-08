@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.17）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.20）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -21,6 +21,10 @@
 #   bash hunter_sil_up.sh --no-clean      # 不清上一轮残留的 sil_bridge（默认会清）
 #   HUNTER_SIL_AUTO_ARM=0 bash hunter_sil_up.sh   # 等价 --no-arm
 #
+#   每轮末尾有两道「速度对账」闸门（V0.2.20）：③a 回显节点自报的直行速度上限，
+#   ⑤ 把车端活动 yaml 的 cruise_max_speed 与仓库模板对照，不一致时直接打印可执行的
+#   sudo sed 修复命令。目的：不再出现「改了生成器但车端仍是旧值」而白跑一整轮。
+#
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
 #   HUNTER_WS_PREFIX    colcon install 目录（默认 ~/HunterEdge/install）
@@ -34,6 +38,7 @@
 #                            崩溃则立即停手并摘日志，不再白耗剩余轮次）
 #   HUNTER_SIL_AUTO_ARM      1=自动发起巡航（默认），0=不发起
 #   HUNTER_SIL_EXTRA_ARGS    追加给 ros2 launch 的参数串（现场应急）
+#   HUNTER_SIL_WAYPOINTS     ⑤ 自检读取的活动 yaml（默认 /etc/hunter/sil_waypoints.yaml）
 #
 # ⚠ 纪律
 #   · **先起仿真、确认当轮 carla.{sim_id}.edge_sensor 已创建，再跑本脚本**。
@@ -47,6 +52,11 @@
 #   · **退出时要连桥接子进程一起收**（V0.2.16）：`ros2 launch` 先退、sil_bridge 子进程
 #     后活是常态（现场 18:1x 那轮：父 21120 已死、子 21125 仍在消费分区），下一轮 ⓪a
 #     每次都得再清一个孤儿。cleanup 现在对桥接做兜底清扫（systemd 单元在跑时不碰）。
+#   · **cruise_* 是「生成时烧进 yaml」的字面值**（V0.2.20）：改 gen_sil_waypoints.py /
+#     sil_waypoints.example.yaml 只影响**下次生成**，车端 /etc/hunter/sil_waypoints.d/ 与
+#     活动文件不会自动更新；且 cruise_max_speed_ 只在节点 init 读一次，改完必须重跑本脚本。
+#     ③a 与 ⑤ 就是为这条纪律设的对账闸门（2026-12-08 现场：生成器已改 1.2，车端仍 0.1，
+#     日志稳定刷 v=0.10，仿真端「指令到达但不执行」，整轮位移 0.22m）。
 #   · 本脚本不新增任何 ROS 话题/服务/消息：只 tail 日志认锚点 + 调既有服务。
 #   · 本文件必须 LF 行尾（Windows 新建需字节级确认，否则 Linux 报 exit 127）。
 set -uo pipefail
@@ -59,6 +69,8 @@ ROUND_TIMEOUT="${HUNTER_SIL_ROUND_TIMEOUT:-300}"
 ROUND_MAX_AGE="${HUNTER_SIL_ROUND_MAX_AGE:-900}"
 ARM_DELAY="${HUNTER_SIL_ARM_DELAY:-2}"
 ARM_RETRIES="${HUNTER_SIL_ARM_RETRIES:-15}"
+# ⑤ 自检读的活动文件：sil_bridge boot 会按 map_id 从 sil_waypoints.d/ 覆盖到它
+WAYPOINTS_ACTIVE="${HUNTER_SIL_WAYPOINTS:-/etc/hunter/sil_waypoints.yaml}"
 do_arm="${HUNTER_SIL_AUTO_ARM:-1}"
 do_verify=1
 do_wait_round=1
@@ -82,6 +94,17 @@ done
 log()  { echo "[sil] $*"; }
 warn() { echo "[sil] ! $*" >&2; }
 die()  { echo "[sil] × $1" >&2; exit "${2:-1}"; }
+
+# 从 yaml 取一个标量键的值（去行内注释与首尾空白；未找到则输出空）
+yaml_num() {
+  [ -f "$1" ] || return 0
+  sed -n -E "s/^[[:space:]]*$2:[[:space:]]*([^#[:space:]]+).*/\1/p" "$1" | head -n 1 || true
+}
+
+# 数值相等（容差 1e-6）：1.2 与 1.20 视为一致，0.1 与 1.2 视为不一致
+num_eq() {
+  awk -v a="$1" -v b="$2" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(d<1e-6)}'
+}
 
 log "════════ HunterEdge 真 SIL 编排（先等当轮 → 起栈 → 自动巡航）════════"
 [ "$do_arm" -eq 1 ] && log "  · 会话建立 ${ARM_DELAY}s 后自动调用 /auto_mission/start_mapping_cruise" \
@@ -310,6 +333,25 @@ else
   log "③ --no-arm：跳过自动巡航"
 fi
 
+# ---- ③a 回显节点实际吃到的直行速度上限（日志锚点）----
+# V0.2.20：cruise_* 是 gen_sil_waypoints.py 在**生成时**烧进 sil_waypoints_<Map>.yaml 的
+#   字面值，改生成器/模板不会回写车端；且 cruise_max_speed_ 只在节点 init 读一次。
+#   于是「改了仓里却没生效」只能靠对照发现（2026-12-08 现场：生成器已改 1.2、车端仍 0.1，
+#   日志稳定刷 v=0.10，整轮位移 0.22m）。这里把节点自报值直接摆出来，与 ⑤ 的文件值对账。
+if [ "$do_arm" -eq 1 ]; then
+  started_line=""
+  for _ in $(seq 1 10); do
+    started_line="$(grep -m1 '自动巡航已启动' "$LOG_FILE" 2>/dev/null || true)"
+    [ -n "$started_line" ] && break
+    sleep 0.5
+  done
+  if [ -n "$started_line" ]; then
+    log "③a 节点生效：$(printf '%s' "$started_line" | sed 's/.*自动巡航已启动/自动巡航已启动/')"
+  else
+    warn "③a 日志里没有「自动巡航已启动」：巡航未真正进入 active（见 ④ 的四项排查）"
+  fi
+fi
+
 # ---- ④ 验收：/cmd_vel 是否真的有帧（仿真端首帧控制超时的直接判据）----
 if [ "$do_verify" -eq 1 ]; then
   log "④ 验证 /cmd_vel 频率（4s 采样）…"
@@ -325,6 +367,60 @@ if [ "$do_verify" -eq 1 ]; then
     bs="$(timeout 6 ros2 topic echo /planning/behavior_state --once 2>&1 | tr '\n' ' ' | cut -c1-200 || true)"
     [ -n "$bs" ] && warn "   behavior_state: $bs"
   fi
+fi
+
+# ---- ⑤ 巡航速度自检（活动 yaml vs 仓库模板）----
+# V0.2.20：两道白跑的教训——cruise_* 不会随生成器/模板更新，而巡航“看得见的”只有日志里的
+#   v=… 与面板上的控制量；等到发现车不动时一整轮已经跑完。本步把“文件里到底是多少”摆出来，
+#   与 ③a 的节点值、仓库模板三方对照：
+#     模板（期望） ≠ 车端 yaml（实际被 launch 读取） → 改生成器/模板但没重新生成部署；
+#     车端 yaml    ≠ ③a 日志（节点真正吃到的）     → 改了文件但没重启节点。
+log "⑤ 巡航速度自检（活动 yaml vs 仓库模板）"
+MAP_ID="$(printf '%s' "$SIM_LINE" | sed -n 's/.*[[:space:]]map=\([^[:space:]]*\).*/\1/p')"
+TEMPLATE_YAML=""
+for cand in "$SCRIPT_DIR/../config/sil_waypoints.example.yaml" \
+            "$SCRIPT_DIR/../../share/hunter_bringup/config/sil_waypoints.example.yaml"; do
+  [ -f "$cand" ] && { TEMPLATE_YAML="$cand"; break; }
+done
+if [ -z "$TEMPLATE_YAML" ] && command -v ros2 >/dev/null 2>&1; then
+  pkg_prefix="$(ros2 pkg prefix hunter_bringup 2>/dev/null || true)"
+  [ -n "$pkg_prefix" ] && [ -f "$pkg_prefix/share/hunter_bringup/config/sil_waypoints.example.yaml" ] \
+    && TEMPLATE_YAML="$pkg_prefix/share/hunter_bringup/config/sil_waypoints.example.yaml"
+fi
+
+file_speed="$(yaml_num "$WAYPOINTS_ACTIVE" cruise_max_speed)"
+want_speed=""
+[ -n "$TEMPLATE_YAML" ] && want_speed="$(yaml_num "$TEMPLATE_YAML" cruise_max_speed)"
+log "   车端活动文件 ${WAYPOINTS_ACTIVE}：cruise_max_speed = ${file_speed:-（未设置）}"
+if [ -n "$TEMPLATE_YAML" ]; then
+  log "   仓库模板 ${TEMPLATE_YAML#*/src/}：cruise_max_speed = ${want_speed:-（未设置）}"
+else
+  warn "   未找到仓库模板 sil_waypoints.example.yaml，无法比对期望值（活动文件仍需人工确认）"
+fi
+
+if [ ! -f "$WAYPOINTS_ACTIVE" ]; then
+  warn "   × 活动文件不存在：launch 的 auto_params_file 会报错，或节点改走 C++ 默认值"
+elif [ -n "$want_speed" ] && [ -n "$file_speed" ] && num_eq "$file_speed" "$want_speed"; then
+  log "   ✓ 与仓库期望一致，无需处理"
+elif [ -n "$want_speed" ]; then
+  warn "   × 不一致：车端 ${file_speed:-（未设置）} ≠ 仓库期望 ${want_speed}"
+  warn "     cruise_* 是生成时烧进 yaml 的字面值，改生成器/模板不会回写车端；且 cruise_max_speed_"
+  warn "     只在节点 init 读一次——改完必须重跑本脚本。以下命令可直接复制执行："
+  # d 目录是源头（boot 会按 map_id 用它覆盖活动文件），两边都要改才能长期一致
+  fix_list="$WAYPOINTS_ACTIVE"
+  if [ -n "$MAP_ID" ] && [ -f "/etc/hunter/sil_waypoints.d/sil_waypoints_${MAP_ID}.yaml" ]; then
+    fix_list="/etc/hunter/sil_waypoints.d/sil_waypoints_${MAP_ID}.yaml
+$WAYPOINTS_ACTIVE"
+  fi
+  echo
+  printf '%s\n' "$fix_list" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    expr="s/^( *cruise_max_speed:).*/\\1 ${want_speed}/"
+    printf "  sudo sed -i -E '%s' %s\n" "$expr" "$f"
+  done
+  echo
+  warn "     活动文件若本来没有该键，sed 不会新增行：改用 echo '    cruise_max_speed: ${want_speed}' | sudo tee -a <文件>"
+  warn "     同批还有 cruise_min_speed / cruise_turn_speed（V0.2.19 定为 0.3 / 0.8）；车端缺行会落 C++ 默认 0.2 / 0.4"
 fi
 
 log "════ 编排完成：栈由本脚本托管（日志见 $LOG_FILE，Ctrl+C 优雅退出）════"

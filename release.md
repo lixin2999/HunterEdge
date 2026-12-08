@@ -6119,4 +6119,167 @@ ESTOP 段宽度（2.3s）与 hz 的 `max`（2.371s）完全一致。而 V0.2.13 
 
 三册版本头升 **V2.48**（基线 V0.2.18），仅在版本头指向本条目；本章节（V0.2.14~V0.2.17）的现场口径不变。
 
+---
+
+## V0.2.19（Date：2026-12-08）
+
+**主题：`cruise_max_speed: 0.1` 是“指令到达但不执行”——SIL 巡航速度回调到可执行区间**
+
+### 一、现象：V0.2.18 的两个验收项已过，但车仍不动
+
+先给 V0.2.18 结账（结论：阈值那一仗打赢了）：
+
+| V0.2.18 验收项 | 本轮实测 | 结论 |
+| --- | --- | --- |
+| #1 `grep -c '暂停巡航'` 降到个位数 | 报错行只来自 **ESTOP 死寂期**（`behavior.mode=ESTOP`，每 3s 一条），巡航在跑的 217s 内没有一条 | ✅ |
+| #2 面板 `线性 m/s` 非零 | 面板 `控制 · 线性 0.10 m/s`、`角 0.00 rad/s`、`控制 20Hz`、`控制延迟 8~14ms` | ✅ |
+| #3 评估位移 ≥ 2.45× | 位移 **0.22m**、`自车状态 速度 0.00 m/s`、位置 `x=563.56` 全程不变 | ❌ |
+
+`grep -n '模式切换'` 全片只有 **2 条**：
+
+```
+209: 模式切换：ESTOP → AUTO
+579: 模式切换：AUTO → ESTOP（/chassis/state 断流：age=4.052s > 4.000s）
+```
+
+而这 2 条的时序很关键：巡航启动在 `1796694111.32`，ESTOP 在 `1796694328.54`，**中间 217.2s 全程 `mode=AUTO`**；同一时刻 `1796694328.53` 正好是 `/Odometry 超时`，而仿真 `218.6s` 刚好跑完、主题停写。即：**断流和 ESTOP 都是收尾噪声，不是运行期故障**。上一轮每 10s 必进一次 ESTOP（132 次暂停），本版 4.0s 阈值是过关的。
+
+### 二、根因：不是链路，是速度值
+
+先把“帧到底发的是什么”钉死：
+
+- 桥接日志：`[巡航] 目标[1/8] 检查点1 距离=98.05m 航向偏差=31.9° v=0.10 w=0.05`（严格 5s 一条，从启动持续到收尾）；
+- 下行帧字段：`codec.build_control_frame()` → `{linear_x, angular_z, wall_ts_ns, seq}`，与仿真端 `_handle_control` 同名；`on_cmd_vel` 原样透传、不限幅；
+- 仿真面板 `控制 · 线性 0.10 m/s` **就是解析到的 `linear_x`**（不是 0，也不是被谁清零）。
+
+所以 `v=0.10` 确实到达了仿真端并被接受。但：
+
+```
+指令 v=0.10 连续 46s（应为 4.6m） → 实际位移 0.22m
+218.6s 总位移 0.22m ≈ 0.001 m/s
+同一时段 距离恒为 98.05m、航向偏差恒为 31.9°（odom 完全没动）
+```
+
+即 **“指令到了、也显示出来了，但车不动”**。位移不是 0 而是 0.22m，这是“目标速度落在执行门限之下、只蠕动”的特征，不是丢帧（丢帧会像 V0.2.18 那样刷 `暂停巡航` + 断流日志）。
+
+同时 `0.1` 本身也与评测口径矛盾：面板判决为 `未达标（零速）最小 0.00 m/s / 要求 1.15×`、`最大无变化距离 0.22m / 要求 ≥ 2.45×`——**上限 0.1 m/s 即使被完美执行也过不了线**。该值原本就是 `sil_waypoints.example.yaml` 里的“首跑安全临时值（≈慢步速），确认平稳后逐步回调 0.5 → 1.0”。
+
+### 三、改动
+
+1. `src/hunter_agents/sil_bridge_agent/tools/gen_sil_waypoints.py` 的 `CRUISE_PARAMS`：
+   - `cruise_max_speed`：`0.1` → **`1.2`**（能被仿真端执行 + 达验收口径）；
+   - 新增 `cruise_min_speed: 0.3`、`cruise_turn_speed: 0.8`。此前生成物里没有这两个键，落的是 C++ 默认 `0.2` / `0.4`——`turn 0.4` 会把大航向偏差段压到验收线以下。
+2. `src/hunter_bringup/config/sil_waypoints.example.yaml` 同步并把注释改成实测口径。
+3. **不动 `autonomous_nav_params.yaml`**：该文件不含 `cruise_*` 键（实车走 C++ 默认 1.0 / 0.2），本轮只改 SIL 口径，实车语义不变。
+
+### 四、部署（车端不用重编）
+
+速度是**生成时烧进 yaml** 的，不是运行时读的；车端改活动航点源文件即可（下次 boot 桥接会把它覆盖到 `/etc/hunter/sil_waypoints.yaml`，auto_mission 启动即读到）：
+
+```bash
+F=/etc/hunter/sil_waypoints.d/sil_waypoints_Town06.yaml
+sudo grep -n 'cruise_max_speed' $F            # 先确认现在是 0.1
+sudo sed -i 's/^\(\s*cruise_max_speed:\s*\).*/\11.2/' $F
+sudo grep -n 'cruise_max_speed' $F            # 应为 1.2
+```
+
+然后照旧跑 `bash src/hunter_bringup/scripts/hunter_sil_up.sh`。
+
+### 五、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | 日志 `自动巡航已启动… 直行速度上限 1.2 m/s` | 参数已生效（若仍写 0.1 → 改错文件/桥接没覆盖） |
+| 2 | 面板 `自车状态 · 速度` 非 `0.00`、`位置 x` 开始变化 | 0.1 就是死区 → 本版成立 |
+| 3 | 若 `速度` 仍 `0.00` | 转 HunterSim 侧：面板“仿真日志”关键字过滤 `ta_managed` / `autopilot`，确认自车是否被 TA/autopilot 接管（接管时我们发什么都不会动，属跨仓只读） |
+| 4 | `grep -c '暂停巡航'` | 只应出现在 `mode=ESTOP` 的死寂期，巡航运行期应为 0 |
+
+### 六、未闭环
+
+1. `0.1 m/s` 是否确属仿真端死区，需本轮跑完确认；若 `1.2` 仍不动，根因在仿真端执行链（TA/autopilot 覆盖 `apply_control`），不在本仓。
+2. `障碍=1.79e308`（`DBL_MAX`，整场未看到任何目标）说明避障闸是“盲开”，而场景里有只狗在 45.2m 处横穿。**提速到 1.2 m/s 前应确认 `/perception/fused_objects` 有无输出**，否则只是把“走不动”换成“撞上去”。
+
+### 七、文档同步
+
+三册版本头升 **V2.49**（基线 V0.2.19），仅在版本头指向本条目。
+
+---
+
+## V0.2.20（Date：2026-12-08）
+
+**主题：`cruise_max_speed` 改了生成器却没到车端——`hunter_sil_up.sh` 加两道速度对账闸门**
+
+### 一、现象：两轮日志一模一样，`v=0.10` 岿然不动
+
+V0.2.19 已把 `CRUISE_PARAMS` 的 `cruise_max_speed` 从 `0.1` 改到 `1.2`，但随后两轮现场实测中，`grep -n '\[巡航\] 目标'` 的**首条时间戳完全相同**：
+
+```
+239:[auto_mission_node-8] [INFO] [1796697025.019647371] ... v=0.10 w=0.05
+```
+
+参数值没有任何变化——不是“改了但没起效”，而是**改动根本没有到达车端**。现场只能靠人肉去猜“到底哪一层没生效”，往往一轮 218s 跑完才发现白跑。
+
+### 二、根因：三层，每一层都能让「改了」等于「没改」
+
+1. **生成时烧进字面值**：`gen_sil_waypoints.py` 的 `render_yaml()`（L126）把 `CRUISE_PARAMS` 逐项 `lines.append("    %s: %s")` 写成 yaml 文本，车端读到的是**上一次生成时**的数值。改 `CRUISE_PARAMS` 只影响“下次生成”。
+2. **编排脚本完全不碰航点**：`hunter_sil_up.sh` 对 `sil_waypoints` **0 匹配**；`hunter_sil.launch.py` L124 的 `auto_params_file` 默认直接指向 `/etc/hunter/sil_waypoints.yaml`，而该文件由 sil_bridge boot 按 `map_id` 从 `/etc/hunter/sil_waypoints.d/sil_waypoints_<Map>.yaml` 覆盖而来。仓库里的模板/生成器与车端这两级文件之间**没有任何自动同步**。
+3. **参数只在 init 读一次**：`auto_mission_node.cpp:389` 是 `cruise_max_speed_ = get_parameter("cruise_max_speed").as_double();`，无 `add_on_set_parameters_callback`；`reloadWaypointsFromFile()`（L573-662）**只解析 `waypoints`、不重读 cruise 参数**。因此“只改文件、不重启节点”同样无效。
+
+三层叠加的结果：改了仓里的文件 → 以为生效 → 实跑还是旧值 → 白跑一整轮。缺的不是修复，是**对账**。
+
+### 三、改动（只动编排脚本，不新增 ROS 接口）
+
+`src/hunter_bringup/scripts/hunter_sil_up.sh`：
+
+1. **③a 节点生效回显**：③ 成功后在日志里轮询 `自动巡航已启动`（最多 5s），把节点**真正吃到的**上限直接打出来——这是唯一可信的“生效证据”。
+2. **⑤ 巡航速度自检**：读 `$WAYPOINTS_ACTIVE`（默认 `/etc/hunter/sil_waypoints.yaml`，可用 `HUNTER_SIL_WAYPOINTS` 覆盖）的 `cruise_max_speed`，与仓库模板 `sil_waypoints.example.yaml` 比对（路径三级回退：`$SCRIPT_DIR/../config/` → install 的 `share/` → `ros2 pkg prefix`）。不一致时打印告警并输出**可直接复制执行**的 `sudo sed`：
+   - 先改 `/etc/hunter/sil_waypoints.d/sil_waypoints_<Map>.yaml`（**源头**，boot 会用它覆盖活动文件）；
+   - 再改活动文件（让“立即生效”和“长期一致”都不落空）。
+   - 覆盖三种边界：活动文件不存在、键不存在（走 C++ 默认）、模板缺失。
+3. 新增纯函数 `yaml_num()`（去行内注释取标量）与 `num_eq()`（1e-6 容差，`1.20` 与 `1.2` 判一致）；头部补 `HUNTER_SIL_WAYPOINTS` 与「cruise_* 是生成时字面值」的纪律条目。
+4. **顺手纠一条旧命令**：V0.2.19 第四节给的 `s/^\(\s*cruise_max_speed:\s*\).*/\11.2/` 中 `\11.2` 在部分 sed 实现下会被读成“第 11 组反向引用”而报错；⑤ 输出的是安全写法 `\1 1.2`（`\1` 与值之间有空格）。
+
+### 四、现场用法（无需任何新参数）
+
+```bash
+bash src/hunter_bringup/scripts/hunter_sil_up.sh
+```
+
+预期输出（不一致时）：
+
+```
+[sil] ③a 节点生效：自动巡航已启动，共 8 个航点，直行速度上限 0.1 m/s
+...
+[sil] ⑤ 巡航速度自检（活动 yaml vs 仓库模板）
+[sil]    车端活动文件 /etc/hunter/sil_waypoints.yaml：cruise_max_speed = 0.1
+[sil]    仓库模板 hunter_bringup/config/sil_waypoints.example.yaml：cruise_max_speed = 1.2
+[sil] !    × 不一致：车端 0.1 ≠ 仓库期望 1.2
+[sil] !      cruise_* 是生成时烧进 yaml 的字面值，改生成器/模板不会回写车端；且 cruise_max_speed_
+[sil] !      只在节点 init 读一次——改完必须重跑本脚本。以下命令可直接复制执行：
+
+  sudo sed -i -E 's/^( *cruise_max_speed:).*/\1 1.2/' /etc/hunter/sil_waypoints.d/sil_waypoints_Town06.yaml
+  sudo sed -i -E 's/^( *cruise_max_speed:).*/\1 1.2/' /etc/hunter/sil_waypoints.yaml
+```
+
+改变量后必须**重跑脚本**（⑤ 的告警里也写了这句）：`cruise_max_speed_` 只在节点 init 读一次。
+
+### 五、验收口径
+
+| # | 输出形态 | 判读 |
+| --- | --- | --- |
+| 1 | ⑤ 打 `✓ 与仓库期望一致` 且 ③a 的数值相同 | 三层贯通，可看车动不动的真结果 |
+| 2 | ⑤ 打 `× 不一致` + 两条 sed | 就是本轮要根治的场景：执行命令后重跑 |
+| 3 | ⑤ ✓ 但 ③a 仍是旧值 | 改了文件没重启节点（init 只读一次） |
+| 4 | `bash -n hunter_sil_up.sh` 通过 | 已在本机用 Git Bash 跑通（语法 + ⑤ 的四个分支 + sed 命令实际生效） |
+
+### 六、未闭环
+
+1. 本版只解决“没生效看不见”，**不解决车不动**：`0.1` 是否属仿真端执行死区、`1.2` 能否被 `apply_control` 采纳，仍需实跑确认。若 ③a 已显示 `1.2` 而面板 `自车状态 · 速度` 仍 `0.00`，转 HunterSim 侧查 `ta_managed` / `autopilot`（跨仓只读）。
+2. 自检只看 `cruise_max_speed` 一个键；`cruise_min_speed` / `cruise_turn_speed` 只以 `warn` 一行提醒（车端缺行会落 C++ 默认 `0.2` / `0.4`，转弯段可能低于验收线），未做逐项对账。
+3. `障碍=1.79e308`（`DBL_MAX`）说明避障闸仍是“盲开”，与 V0.2.19 同一未闭环项。
+
+### 七、文档同步
+
+三册版本头升 **V2.50**（基线 V0.2.20），且 `Deployment_Guide.md` §9 的 SIL 编排步骤补 ③a / ⑤ 两道闸门。
+
 

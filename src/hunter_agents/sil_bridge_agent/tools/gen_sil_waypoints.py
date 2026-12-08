@@ -67,7 +67,14 @@ except ImportError:  # 仿真机上没有 HunterEdge 包：同式回退（勿单
 #: 巡航段参数：与 autonomous_nav_params.yaml / sil_waypoints.example.yaml 同源，
 #: 改动必须三处同步（auto_mission 启动巡航时热重载的是本文件产出的整段）。
 CRUISE_PARAMS = [
-    ("cruise_max_speed", 0.1),      # m/s，SIL 保守速度
+    # V0.2.19：0.1 m/s 实测在仿真端「指令到达但不执行」——桥接日志稳定输出
+    #   `[巡航] 目标… v=0.10 w=0.05`、仿真面板也显示 `控制 线性 0.10 m/s`，但
+    #   `自车状态 速度 0.00 m/s`、218.6s 仅位移 0.22m（≈0.001 m/s）。该值同时
+    #   低于验收口径，故回调到可执行区间。cruise_min_speed / cruise_turn_speed
+    #   一并显式写入，否则落 C++ 默认（0.2 / 0.4），转弯段会被压到验收线以下。
+    ("cruise_max_speed", 1.2),      # m/s，SIL 直行速度上限（须可执行且达验收口径）
+    ("cruise_min_speed", 0.3),      # m/s，接近航点减速下限（必须 < cruise_max_speed）
+    ("cruise_turn_speed", 0.8),     # m/s，航向偏差 > cruise_yaw_slow_deg 时限速
     ("cruise_standoff_m", 1.5),
     ("cruise_curb_margin_m", 1.0),
     ("waypoint_xytol", 0.5),
