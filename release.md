@@ -5896,7 +5896,7 @@ V0.2.11 退役锚点清单继续有效（出现 ⇒ 旧版仍在跑）。新失�
 - 失败路径自检：故意把 `--boot-timeout` 设小（如 `--boot-timeout 5`），脚本退出后 `pgrep -af sil_bridge` 应为**空**（旧版此处必留孤儿）。
 - 降载验收：仿真端 `EDGE_LINK_DEPTH_FPS=1` 并在 `.env` 改后**重启 `huntersim up`**（`EdgeLinkSettings` 只在进程启动时读一次），再看 `/viz/api/status` 的 `edge_link`。
 - **2026-12-07 10:02 现场验证（闸门生效，本版主问题闭环）**：起栈前 `sudo pgrep -af 'sil_bridge_node|sil_bridge_agent|hunter_sil.launch.py'` 见 **4 个**残留（`10583`/`11184` 为更早几轮的孤儿桥接、`16207`/`16212` 为 17:50 那次 `die` 留下的 `ros2 launch` + 桥接），脚本打印 `⓪ 检测到上一轮残留` → `⓪ 残留已清理，继续`，随后 `② 会话已建立：sim_id=sim-20261207100206-85482b60 scene=… map=Town04 watchdog=500ms`（起栈后约 30s，且当轮主题是那一刻新生的）⇒ “300s 空转”不再复现。
-- **同轮暴露的新口径（单条 3.5MB 帧垄断单条 producer）**：`depth=1Hz` 下仿真端 41s 只发出 depth 21 / rgb 21 / lidar 61 / imu 93 / ego 113 帧——**各流按同一比例塌**（连控制回传的 `control_age_ms` 也到 25271 ms、`control_hz` 落到 0），而 `send_errors=0`、`sensor_record_dropped=0`（都是 `限频丢弃`）⇒ 不是丢帧策略、也不是记录上限，而是**一帧深度（面板 3.52MB/帧）把单条 producer 管道占满**（单 producer + 持 `_lock` 的 `_send()` + `max_block_ms=1000`），其余流量全在它后面排队过期。故“车动不起来”的最终落点是**单帧尺寸**：先把 `EDGE_LINK_DEPTH_FPS=0` 验证其它流回标称（车端零改动），要留深度必须把单帧压到 <1MB（640×360 32FC1 ≈0.92MB 或 16UC1 ≈0.46MB，属 HunterSim 侧改动）。“可持续吞吐 ≈5MB/s”只是这条管道的数量级描述，真正的判据是**单帧占用管道的时长**（3.5MB ÷ 5MB/s ≈ 0.7s/帧）。
+- **同轮暴露的新口径（单条 3.5MB 帧垄断单条 producer）**：`depth=1Hz` 下仿真端 41s 只发出 depth 21 / rgb 21 / lidar 61 / imu 93 / ego 113 帧——**各流按同一比例塌**（连控制回传的 `control_age_ms` 也到 25271 ms、`control_hz` 落到 0），而 `send_errors=0`、`sensor_record_dropped=0`（都是 `限频丢弃`）⇒ 不是丢帧策略、也不是记录上限，而是**一帧深度（面板 3.52MB/帧）把单条 producer 管道占满**（单 producer + 持 `_lock` 的 `_send()` + `max_block_ms=1000`），其余流量全在它后面排队过期。故“车动不起来”的最终落点是**单帧尺寸**：先把 `EDGE_LINK_DEPTH_FPS=0.1` 验证其它流回标称（车端零改动；**注意不能写 0——`EdgeLinkSettings` 的 fps 字段是 `gt=0`，0 会在 `huntersim up` 启动时抛 `ValidationError`，即本轮实测**），要留深度必须把单帧压到 <1MB（640×360 32FC1 ≈0.92MB 或 16UC1 ≈0.46MB，属 HunterSim 侧改动）。“可持续吞吐 ≈5MB/s”只是这条管道的数量级描述，真正的判据是**单帧占用管道的时长**（3.5MB ÷ 5MB/s ≈ 0.7s/帧）。
 
 ### 五、验收口径
 
@@ -5914,4 +5914,76 @@ V0.2.11 退役锚点清单继续有效（出现 ⇒ 旧版仍在跑）。新失�
 - `README.md`：版本头；§15.9 补单实例/吞吐两条判读（重复 `sil_bridge` 签名、`sensor_hz` 全线塌）。
 - `User_Manual.md`：版本头；§11.5 新增 `SIL 自检：…未分配到分区` 行（含 `pgrep`/`--no-clean` 处置）并纠正深度上限那行的 broker 步骤（`entity-name 1` / `localhost:9092` / `dcompose`）。
 - `Deployment_Guide.md`：版本头与变化块；§9.7 新增“重复桥接抢分区”行、纠正 broker 抬限三步。
+
+---
+
+## V0.2.15（Date：2026-12-07）
+
+**主题：SIL 编排 ③ 巡航服务调用加超时——`ros2 service call` 永久阻塞不再把 ③/④ 一起吃掉**
+
+### 一、现象与定性（2026-12-07 18:10–18:18 现场）
+
+- **现象**：`hunter_sil_up.sh` 打印到 `[sil] 2s 后发起 mapping 巡航…` 之后**再无任何输出**（两次编排都一样）。同时仿真面板：`控制频率 0.0 Hz`、`控制延迟 9197ms → 21152ms`（最后一帧控制后一直没再来）、`控制帧数` 仅几位数、自车位置 218s 内一直停在 `(563.56, 41.73)`、`ego_speed_stuck: desired=0.0 frames=39`——评估判 `未达标（零速）`。
+- **定性**：① `out="$(ros2 service call …)"` **没有超时**，服务端不响应时永久阻塞 ⇒ 脚本既打不出 `③ 巡航已发起`，也走不到 `④ /cmd_vel` 验收，现场看着就是“卡在 2s 后发起巡航”；② `/cmd_vel` 断流与它同源——`cruiseControlStep()` 是 auto_mission 定时器回调，服务/定时器同在默认 executor，主循环一旦卡住就两者一起停（仿真端只是看不见车端在干什么）；③ 这不是“带宽不够”的延续：`depth=0.1Hz` 后 rgb 已回到 `1.8/2.0`、ego `12.9~15.7/20`，且单帧字节总量已降到 ~0.5MB/s。
+
+### 二、变更
+
+| 文件 | 变更 |
+| --- | --- |
+| `hunter_bringup/scripts/hunter_sil_up.sh` | ③ 的服务调用改为 `timeout 10 ros2 service call …`，`rc=124` 时打一条「巡航服务 10s 无响应：auto_mission 主循环可能已卡住」并给出 `ros2 node list`/`ps` 取证命令，不再卡死；④ 无帧分支新增 `d) pgrep -af 'auto_mission_node\|sil_bridge_node'` 与一次 `ros2 topic echo /planning/behavior_state --once` 回显；头部用法与纪律段同步补条目 |
+
+### 三、约束
+
+1. 只改编排脚本的超时与取证输出，**不碰** auto_mission/桥接的任何控制语义；`start_mapping_cruise` 的成败仍以 `success=True` 为准。
+2. 服务调用超时（`124`）累计到 `ARM_RETRIES` 次仍未成功时，仍按旧口径打 WARN 并继续做 ④——编排绝不因为巡航没起来而不给出证据。
+3. 超时判定的是“服务端没回应”，**不是**“巡航失败”；`success=False` 的失败原因（航点热重载失败、`/Odometry` age 超限、`/estop` 激活）仍按原文打印。
+
+### 四、验证与部署
+
+- 车端：`colcon build --symlink-install --packages-select hunter_bringup`（脚本随 `install(DIRECTORY scripts)` 安装）。
+- 正常路径：`③ 巡航已发起（第 1 次尝试）` 应在一个调用周期内出现；若打印 `新服务 10s 无响应`，按提示取证 `ros2 node list | grep auto_mission`、`ps -o pid,pcpu,pmem,stat -p $(pgrep -f auto_mission_node)`、`py-spy dump --pid <pid>`。
+- 断流路径：`④` 应自动回显 `behavior_state`（`mode` 字段）与 `pgrep` 结果，下一轮直接据此定位而不用再手戋。
+
+### 五、验收口径
+
+| # | 锚点 | 判读 |
+| --- | --- | --- |
+| 1 | `2s 后发起 mapping 巡航…` 后 12s 内必有下一行（`③ 巡航已发起` 或超时/失败 WARN） | 脚本不再无声卡死 |
+| 2 | 超时 WARN 附带的 `ps` 行能看到 `auto_mission_node` 的 `%CPU` 与线程计数 | 便于区分“节点死了”与“节点活着但不转” |
+| 3 | `④` 输出的 `behavior_state` 含 `mode` 字段 | 一条命令替代手工 echo |
+
+### 六、文档同步
+
+三册版本头升 **V2.45**（基线 V0.2.15），仅在版本头指向本条目；本章节（V0.2.14）的现场口径不变。
+
+---
+
+## V0.2.16（Date：2026-12-07）
+
+**主题：编排退出时兜底清扫 `sil_bridge` 子进程——“父 launch 已死、子进程还在消费分区”的孤儿从源头堵掉**
+
+### 一、现象与定性（2026-12-07 18:1x 现场）
+
+- 18:10 那轮 `hunter_sil_up.sh` 的 ⓪a **只命中 1 个残留**：`21125 …/sil_bridge_node`，而上一轮的 `ros2 launch` 主进程（`21120`）已不在。
+- 口径由此明确：孤儿不是“pkill 没杀干净”，而是**父进程先退、子进程后活**——`ros2 launch` 收到 SIGINT 后自己先结束，`sil_bridge_node` 子进程继续消费 `carla.*.edge_sensor` 的单分区。
+- 后果：每轮都要 ⓪a 再清一次（多花 5~6s）；若某一轮恰好在“父已退、子未死”的窗口里起栈，仍是两个消费者抢一个分区。
+
+### 二、改动（`src/hunter_bringup/scripts/hunter_sil_up.sh`）
+
+1. 新增 `BRIDGE_PAT='sil_bridge_node|sil_bridge_agent'` 与 `bridge_procs()`——**只认桥接、不含 `ros2 launch`**，供 cleanup 用（`SIL_PAT` 仍含 launch，供 ⓪a 整体清场）。
+2. `cleanup()` 在杀完 `ros2 launch` 之后追加兜底清扫：`bridge_procs` 非空 → `pkill -INT`（补零速帧）→ 5s → `pkill -KILL`。
+3. 前置保护：`systemctl is-active sil-bridge` 为真时**直接返回**——systemd 单元在跑时那是它的桥接，脚本不能碰。
+
+### 三、验收口径
+
+| # | 命令 | 判读 |
+| --- | --- | --- |
+| 1 | Ctrl+C 退出脚本后 `pgrep -af 'sil_bridge_node|sil_bridge_agent'` | **应为空**（V0.2.15 及以前会留下一个 `sil_bridge_node`） |
+| 2 | 紧接着重跑脚本，⓪a 应打印不出“检测到上一轮残留” | 孤儿已不再跨轮残留 |
+| 3 | `systemctl is-active sil-bridge` 为 `active` 时退出脚本 | 桥接**不受影响**（仍由单元托管） |
+
+### 四、文档同步
+
+三册版本头升 **V2.46**（基线 V0.2.16），仅在版本头指向本条目；本章节（V0.2.14/V0.2.15）的现场口径不变。
+
 

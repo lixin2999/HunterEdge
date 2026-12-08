@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.14）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.2.16）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -40,6 +40,12 @@
 #   · **同一时刻只允许一个 sil_bridge**（V0.2.14）：carla.*.edge_sensor 只有 1 个分区，
 #     同 group 的第二个消费者会把分区独吞、后者永久静默空转。本脚本起栈前会清上一轮残留，
 #     并以 EXIT trap 收尾，失败退出也不再留孤儿进程。
+#   · **③ 巡航服务调用带 10s 超时**（V0.2.15）：服务端不响应时 `ros2 service call` 会
+#     永久阻塞，脚本既不打印 ③ 也不做 ④ 验收（现场看着像卡死），且往往与 /cmd_vel
+#     断流同时出现（同一个阻塞的 auto_mission 主循环）。
+#   · **退出时要连桥接子进程一起收**（V0.2.16）：`ros2 launch` 先退、sil_bridge 子进程
+#     后活是常态（现场 18:1x 那轮：父 21120 已死、子 21125 仍在消费分区），下一轮 ⓪a
+#     每次都得再清一个孤儿。cleanup 现在对桥接做兜底清扫（systemd 单元在跑时不碰）。
 #   · 本脚本不新增任何 ROS 话题/服务/消息：只 tail 日志认锚点 + 调既有服务。
 #   · 本文件必须 LF 行尾（Windows 新建需字节级确认，否则 Linux 报 exit 127）。
 set -uo pipefail
@@ -114,7 +120,10 @@ log "launch 日志：$LOG_FILE"
 # sil_bridge_agent（launch 追加 -r __node:=…），systemd 单元 sil-bridge.service 跑的是前者。
 # 两个都匹配，避免只按一个名字漏杀（漏一个就等于没清）。
 SIL_PAT='hunter_sil\.launch\.py|sil_bridge_node|sil_bridge_agent'
+# 只认桥接、不含 ros2 launch：cleanup 兜底清扫用它，否则会把正在收尾的 launch 也算进来。
+BRIDGE_PAT='sil_bridge_node|sil_bridge_agent'
 sil_procs() { pgrep -af "$SIL_PAT" 2>/dev/null || true; }
+bridge_procs() { pgrep -af "$BRIDGE_PAT" 2>/dev/null || true; }
 if [ "$do_clean" -eq 1 ]; then
   # systemd 常驻与手工 launch 只能留一个：单元是 Restart=on-failure + RestartSec=5，
   # 被杀后 5s 自己回来接着抢分区，所以必须先让单元停下（需要 root），而不是靠 pkill 硬抗。
@@ -192,6 +201,24 @@ cleanup() {
     done
     kill -0 "$LAUNCH_PID" 2>/dev/null && kill -TERM "$LAUNCH_PID" 2>/dev/null || true
   fi
+  # V0.2.16：`ros2 launch` 先退、sil_bridge 子进程后活是常态，于是下一轮 ⓪a 每次都得再清
+  #   一个孤儿（残留 = 同组第二个消费者，会把单分区独吞）。这里兜底清扫；桥接仍按 SIGINT
+  #   优先（补零速帧），systemd 单元在跑时不能碰（那可能是它的桥接）。
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sil-bridge 2>/dev/null; then
+    return 0
+  fi
+  if [ -z "$(bridge_procs)" ]; then
+    return 0
+  fi
+  log "收尾：清理遗留 sil_bridge 子进程"
+  pkill -INT -f "$BRIDGE_PAT" 2>/dev/null || true
+  for _ in $(seq 1 10); do
+    [ -z "$(bridge_procs)" ] && break
+    sleep 0.5
+  done
+  if [ -n "$(bridge_procs)" ]; then
+    pkill -KILL -f "$BRIDGE_PAT" 2>/dev/null || true
+  fi
 }
 # V0.2.14：失败退出（die）也必须收尾——旧版 ② 超时直接 exit，把 ros2 launch 与其
 # sil_bridge 留成孤儿，下一轮必然被它抢占分区（就是上面 ⓪a 那段根因）。
@@ -242,7 +269,19 @@ if [ "$do_arm" -eq 1 ]; then
   armed=0
   i=1
   while [ "$i" -le "$ARM_RETRIES" ]; do
-    out="$(ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger 2>&1)"
+    # ⚠ V0.2.15：服务调用必须带超时。2026-12-07 两次现场编排都停在
+    #   「2s 后发起 mapping 巡航…」之后毫无输出——`ros2 service call` 在服务端不响应时
+    #   **永久阻塞**，脚本既不打印 ③ 也不做 ④ 验收，现场看着就像卡死（与 /cmd_vel 断流
+    #   同时出现，因为两者指向同一个阻塞的 auto_mission 主循环）。
+    out="$(timeout 10 ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger 2>&1)"
+    svc_rc=$?
+    if [ "$svc_rc" -eq 124 ]; then
+      warn "   巡航服务 10s 无响应（第 ${i}/${ARM_RETRIES} 次）：auto_mission 主循环可能已卡住"
+      warn "   取证：ros2 node list | grep auto_mission；ps -o pid,pcpu,pmem,stat -p \$(pgrep -f auto_mission_node)"
+      sleep 2
+      i=$((i + 1))
+      continue
+    fi
     if printf '%s' "$out" | grep -q "success=True"; then
       armed=1
       log "③ 巡航已发起（第 ${i} 次尝试）"
@@ -264,10 +303,13 @@ if [ "$do_verify" -eq 1 ]; then
   if printf '%s' "$hz_out" | grep -q "average rate"; then
     log "   /cmd_vel 有帧：$(printf '%s' "$hz_out" | grep -m1 "average rate")"
   else
-    warn "   /cmd_vel 4s 内没有帧 —— 仿真端会在 30s 后判 edge_control_unavailable，按下面三条查："
-    warn "   a) ros2 topic echo /planning/behavior_state    # mode 是否为 AUTO"
+    warn "   /cmd_vel 4s 内没有帧 —— 仿真端会在 30s 后判 edge_control_unavailable，按下面四条查："
+    warn "   a) ros2 topic echo /planning/behavior_state --once   # mode 是否为 AUTO"
     warn "   b) ros2 topic hz /chassis/state               # 是否新鲜（ESTOP 会卡住巡航）"
     warn "   c) ros2 topic hz /Odometry /perception/fused_objects  # 巡航门控第 3/4 条"
+    warn "   d) pgrep -af 'auto_mission_node|sil_bridge_node'   # 进程是否还在（数量只应有 1 个桥接）"
+    bs="$(timeout 6 ros2 topic echo /planning/behavior_state --once 2>&1 | tr '\n' ' ' | cut -c1-200 || true)"
+    [ -n "$bs" ] && warn "   behavior_state: $bs"
   fi
 fi
 
