@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import re
 import sys
 import time
@@ -90,17 +91,32 @@ def _visible_topics(conf, timeout: float, pattern: re.Pattern):
 def _age_s(topic: str) -> float:
     """按主题名里的 sim_id 时间戳估算「这一轮创建于多久之前」（秒）；解析不出返回 -1。
 
-    按**本机本地时区**解析（车端与仿真机同一时区）；结果只用于 ``--max-age`` 告警，
-    不参与「是否起栈」的判定，所以即使两端时区不一致也只是告警噪点。
+    V0.3.8：sim_id 的 14 位时间戳是 **UTC**（实测 `sim-20261215024711-…` 对应车端本地
+    10:47:11 / UTC+8；`sim-20261215021054-…` 对应本地 10:10:54），V0.3.7 按 ``time.mktime``
+    当本机本地时解析 ⇒ 新轮被多算 8h（“创建于 28921s 前”），`--max-age 900` 把**当轮**也判成
+    超龄旧轮、⓪ 永久阻断（2026-12-15 10:47 现场：仿真在跑新轮，车端却一直等）。
+    这里两种解释各算一次、取更年轻者（clamp ≥ 0）：仿真端按 UTC 或按本机本地时生成都不误判。
     """
     match = _SIM_TS_RE.search(topic)
     if not match:
         return -1.0
     try:
-        created = time.mktime(time.strptime(match.group(1), "%Y%m%d%H%M%S"))
+        naive = time.strptime(match.group(1), "%Y%m%d%H%M%S")
     except ValueError:
         return -1.0
-    return max(0.0, time.time() - created)
+    now = time.time()
+    ages = []
+    try:
+        ages.append(now - time.mktime(naive))     # 名字时间戳 = 本机本地时
+    except (OverflowError, ValueError):
+        pass
+    try:
+        ages.append(now - calendar.timegm(naive))  # 名字时间戳 = UTC（现场实际）
+    except (OverflowError, ValueError):
+        pass
+    if not ages:
+        return -1.0
+    return max(0.0, min(ages))
 
 
 def main(argv=None) -> int:

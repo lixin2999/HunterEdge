@@ -7488,7 +7488,51 @@ V0.3.5 的 ⑥ 只能看到 `vision_perception` 打的「深度图未就绪」�
 
 ### 九、文档同步
 
-三册版本头升 **V2.60**（基线 V0.3.7）。
+三册版本头升 **V2.61**（基线 V0.3.8）。
+
+## V0.3.8（Date：2026-12-15）
+
+2026-12-15 10:47 现场。**V0.3.7 的 ⓪ 把仿真端当轮新主题误判为「超龄旧轮」并永久阻断：仿真端新轮 `sim-20261215024711-be6b482e` 已在跑、面板五条流在发，车端脚本却一直 `只见超龄旧轮` 等到 300s rc=3。** 同时仿真端日志显示控制消费者组 `carla-edge-control-sim-…` 被 broker 拒（`Broker: GroupAuthorization failed`），会话建立 60s 无 `/cmd_vel` → `edge_control_unavailable`、场景 failed。本版只修车端时区误判（脚本 1 处 + 1 份新单测）；仿真端组权限属跨仓，按第二节处置。
+
+### 一、现场取证
+
+| 环节 | 结果 |
+| --- | --- |
+| 车端脚本 | 最新可见 `carla.sim-20261215024458-92b59a21.edge_sensor`「创建于 28921s 前」⇒ 被 `--max-age 900s` 判超龄；每 5s 一轮巡检 58 次全是「只见超龄旧轮」，等满 300s rc=3 |
+| 时间对账 | 28921 s = 8h02m01s；`02:44:58 + 8h02m01s = 车端本地 10:46:59` ⇒ sim_id 内嵌 14 位时间戳是 **UTC**（车端本地 UTC+8）；V0.3.6 的 `sim-20261215021054` ↔ 本地 10:10:54 同理 |
+| 仿真端面板/日志（截图） | 会话已建立 `sim_id=sim-20261215024711-be6b482e`、实例 running；五条流在发（标称 rgb 2/depth 1/lidar 10/imu 50/ego_state 20，实际 1.8/0.6/1.9/2.7/5.2，限流丢弃 143/131/340/167/0）；`EDGE_LINK_DEPTH_FPS=1` 已生效（标称 1.0） |
+| 仿真端错误 | 日志反复 `Failed to join group carla-edge-control-sim-20261215024711-be6b482e: Broker: GroupAuthorization failed` / `Coordinator query for group … failed: Broker: GroupAuthorization failed`；随后 `edge_control_unavailable: 会话已建立 60.0s 内未收到车辆任何 /cmd_vel（EDGE_LINK_FIRST_CONTROL_TIMEOUT_S）`，评估 failed |
+| 车端日志 | 车端卡在 ⓪ 根本没起栈（无 `SIL 会话开始`），不可能发 `/cmd_vel` |
+
+### 二、根因（2 条：1 条本仓 + 1 条跨仓）
+
+1. **⓪ 时区误判（本仓，V0.3.7 引入）**：`hunter_sil_round_wait.py::_age_s` 用 `time.mktime(time.strptime(...))` 把 sim_id 的 14 位时间戳当**本机本地时**解析，而仿真端实际写的是 **UTC** ⇒ 新轮年龄被多算 8h（28800s）> `--max-age 900`，当轮被当成超龄旧轮、永远不放行。V0.3.6 及以前 `max-age` 只告警不阻断所以未暴露；V0.3.7 改成默认阻断后立即踩中。
+2. **仿真端控制消费者组无权限（跨仓：HunterSim / broker ACL）**：`carla-edge-control-sim-<sim_id>` 是每轮新建的 consumer group 名，`Broker: GroupAuthorization failed` 说明仿真端 mTLS 主体对 GROUP `carla-edge-control-*` 缺 READ/DESCRIBE（topic 权限不等于 group 权限）。即使车端起栈并把 `/cmd_vel` 写入 `carla.sim-<sim_id>.edge_control`，仿真端也 join 不了组、收不到控制帧，仍会在 60s 后 `edge_control_unavailable`。
+
+### 三、改动（脚本 1 处 + 单测）
+
+| 位置 | 改动 |
+| --- | --- |
+| `hunter_sil_round_wait.py` `_age_s` | 时间戳按「本地时（`time.mktime`）」与「UTC（`calendar.timegm`）」各算一次年龄，取更年轻者并 clamp ≥0；仿真端按任一时区生成都不误判。docstring 写明 UTC 事实与本次踩坑 |
+| `hunter_sil_up.sh` 头部 | 版本号 V0.3.7→V0.3.8，注记本次时区误判（脚本逻辑零变化） |
+| `hunter_bringup/test/test_hunter_sil_round_wait.py`（新增） | 4 条：UTC 生成→新鲜、本地时生成→新鲜、7 天前→超龄、非法时间戳→-1 |
+
+### 四、验证
+
+- `python src/hunter_bringup/test/test_hunter_sil_round_wait.py` → `ROUND_WAIT_OK: 4 tests`。
+- `python -m py_compile src/hunter_bringup/scripts/hunter_sil_round_wait.py` 通过。
+- 本机无 bash：车端仍需 `bash -n src/hunter_bringup/scripts/hunter_sil_up.sh && python3 -m py_compile src/hunter_bringup/scripts/hunter_sil_round_wait.py`。
+
+### 五、未闭环 / 跨仓处置
+
+1. **仿真端消费者组 ACL（必须先修，否则车端起栈后仍 60s 超时）**：让仿真端 mTLS 主体对 GROUP `carla-edge-control-*`（及当轮 topic `carla.sim-*.edge_control`）有 READ/DESCRIBE；或由仿真端把 `group.id` 改为 broker 已授权的固定组名（每轮换主题、组名复用即可）。验收：仿真端日志不再出现 `GroupAuthorization failed`，面板「控制接收」帧数 5~10s 内 >0、`control_received>0`。
+2. **面板实际 Hz 仍只有标称 0.3~0.9 倍、限流丢弃持续累积**（rgb 143 / depth 131 / lidar 340 / imu 167 / ego_state 0）——`EDGE_LINK_DEPTH_FPS=1` 已生效，仍需按 V0.3.7 第五节关闭录制/切片上传并核对 `EDGE_LINK_MAX_RECORD_BYTES`、CPU 占用；属跨仓。
+3. `sim-20261215024711` 场景 `评估 failed` 是结果不是原因（实例在 60s 控制超时后主动截断并停写）。
+
+### 六、文档同步
+
+三册版本头升 **V2.61**（基线 V0.3.8）。
+
 
 
 
