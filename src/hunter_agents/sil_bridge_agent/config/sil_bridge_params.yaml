@@ -1,4 +1,4 @@
-# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.2.0 / HunterSim V3.9.0）
+# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.3.9 / HunterSim V3.10.5）
 #
 # ⚠ 安全约定：本文件**不写任何凭据**。Broker / SCRAM 口令 / mTLS 证书路径统一来自
 #   /etc/hunter/kafka/kafka.properties（目录 0750 / properties 0640 / 私钥 0600，不入版本库）。
@@ -62,6 +62,24 @@ sil_bridge_agent:
     # 几乎必然是「启动瞬间可见的最新轮次其实已是停写的旧轮」（仿真端还没建当轮主题），
     # 直接 WARN 指向启动顺序，不再只剩一句无信息量的「会话结束」。
     startup_round_alive_s: 3.0
+
+    # ── 常驻待命与自动接入（V0.3.9）──
+    # 车端不设超时等待：起栈即待命，随时接收仿真端下发的新场景。
+    # round_max_age_s >0：最新轮 sim_id 时间戳年龄超过该值时视为已停写的历史轮，
+    # 启动/巡检都跳过不绑定（不退回正则回放历史）；等新场景出现自动实名接入。
+    # 双时区解析（本地/UTC 取年轻者），不受仿真机与车端时差影响。
+    round_max_age_s: 900.0
+    # 会话 boot 后自动调用 start_mapping_cruise（车端常驻无人值守）：
+    # 延迟 delay 秒后调用，失败每 interval 秒重试，最多 retries 次；
+    # 换新 sim_id 重新排队；stop 帧取消待办；调用失败只 WARN 退回人工服务调用。
+    auto_start_cruise: true
+    auto_start_service: "/auto_mission/start_mapping_cruise"
+    auto_start_delay_s: 2.0
+    auto_start_retries: 30
+    auto_start_retry_interval_s: 1.0
+    auto_start_service_timeout_s: 5.0
+    # 无会话常驻待命心跳周期（秒，<=0 关闭）：与 10s「SIL 链路：无会话」互补。
+    standby_log_interval_s: 30.0
 
     # ── ROS 话题映射（默认值 = sensor_params.yaml，禁止随意改名）──
     lidar_topic: "/lidar_points"

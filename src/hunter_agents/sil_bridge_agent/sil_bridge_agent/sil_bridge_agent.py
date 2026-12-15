@@ -78,6 +78,7 @@ from .codec import (
     latest_sensor_topic,
     sensor_topic_candidates,
     sim_id_from_topic,
+    topic_age_s,
 )
 from .session import STREAM_LOG_PREFIX, SessionState, StreamRateLimiter, StreamTelemetry
 
@@ -247,6 +248,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # 首轮会话「秒结束」判据（V0.2.8）：绑定到的轮次在这么短时间内就 stop/断流，
     # 几乎必然是「启动瞬间可见的最新轮次其实已是停写的旧轮」。
     "startup_round_alive_s": 3.0,
+    # ── 常驻待命与自动接入（V0.3.9）──
+    # 车端不设超时等待：启动即待命，随时接收仿真端下发的新场景。
+    # round_max_age_s >0：最新轮 sim_id 时间戳年龄超过该值时视为已停写的
+    # 历史轮，不绑定、也不退回正则回放历史；内置默认 0 关闭（裸默认保持旧行为，
+    # YAML 才设 900.0）。
+    "round_max_age_s": 0.0,
+    # 会话 boot 后自动调用 start_mapping_cruise（车端常驻无人值守）；
+    # 内置默认 False，YAML 才开（单测与裸默认不触碰 auto_mission）。
+    "auto_start_cruise": False,
+    "auto_start_service": "/auto_mission/start_mapping_cruise",
+    "auto_start_delay_s": 2.0,
+    "auto_start_retries": 30,
+    "auto_start_retry_interval_s": 1.0,
+    "auto_start_service_timeout_s": 5.0,
+    "standby_log_interval_s": 30.0,   # 无会话待命心跳周期（秒），<=0 关闭
 }
 
 
@@ -367,6 +383,19 @@ class SilBridgeAgent:
         self._session_boot_ts = 0.0
         self._short_round_warned = False
 
+        # ── 常驻待命与自动巡航（V0.3.9）──
+        # 轮次超龄只跳过不绑定，等仿真端下发新场景后由巡检自动实名接入；
+        # 会话 boot 后由独立线程（sil-arm）延迟调用 start_mapping_cruise。
+        self._cruise_client: Any = None
+        self._cruise_srv_type: Any = None
+        self._arm_lock = threading.Lock()
+        self._arm_target_sim = ""
+        self._arm_due_ts = 0.0
+        self._arm_attempts = 0
+        self._arm_done_sim = ""
+        self._stale_skip_logged = ""
+        self._standby_last_ts = 0.0
+
     # ------------------------------------------------------------------
     # ROS2
     # ------------------------------------------------------------------
@@ -421,6 +450,26 @@ class SilBridgeAgent:
         #   这个数直接归零，比等「仿真端 edge_control_unavailable」早整整 30s。
         self._cmd_vel_sub = self.ros_node.create_subscription(
             Twist, cfg["cmd_vel_topic"], self.on_cmd_vel, 10)
+
+        # V0.3.9：常驻无人值守——会话 boot 后自动调用 start_mapping_cruise。
+        # 只在显式开启 auto_start_cruise 时建 client（内置默认关）；service client
+        # 不增加订阅者，/cmd_vel 仍是唯一订阅。创建失败只 WARN，退回人工调服务。
+        if bool(cfg.get("auto_start_cruise", False)):
+            create_client = getattr(self.ros_node, "create_client", None)
+            if callable(create_client):
+                try:
+                    from std_srvs.srv import Trigger
+                    service = str(cfg.get("auto_start_service",
+                                         "/auto_mission/start_mapping_cruise"))
+                    self._cruise_srv_type = Trigger
+                    self._cruise_client = create_client(Trigger, service)
+                    logger.info(
+                        "SIL 自动巡航客户端已就绪：%s（会话 boot 后 %.1fs 自动调用）",
+                        service, float(cfg.get("auto_start_delay_s", 2.0) or 0.0))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "SIL 自动巡航客户端创建失败（不影响 SIL 链路，可手动发起巡航）：%s",
+                        exc)
 
         self.spin_thread = threading.Thread(target=self.ros_spin, daemon=True)
         self.spin_thread.start()
@@ -534,13 +583,23 @@ class SilBridgeAgent:
             # on_assign 是「是否真的拿到分区」的唯一可观测点：同 group 的第二个消费者
             # 会静默空转，不挂回调时两种情形在日志里完全同形。
             if not self._discover_sensor_topic():
-                self.sensor_consumer.subscribe(
-                    [cfg["sensor_topic_regex"]],
-                    on_assign=self._on_sensor_assign, on_revoke=self._on_sensor_revoke)
-                self._subscribe_ts = time.time()
-                logger.info(
-                    "SIL 订阅：%s（正则；启动时 broker 未返回任何 carla.*.edge_sensor，"
-                    "发现线程会在它出现后收敛到实名 Topic）", cfg["sensor_topic_regex"])
+                if self._visible_sensor_topics:
+                    # V0.3.9 常驻待命：看得见轮次但最新轮已超龄 → 不绑定任何轮次、
+                    # 也**不退回正则**（正则会回放历史轮），保持零订阅等新场景。
+                    logger.info(
+                        "SIL 待命：可见 %d 轮但最新轮已超龄（>%.0fs），不订阅任何历史轮次；"
+                        "等仿真端下发新场景后由巡检每 %.0fs 自动实名接入",
+                        len(self._visible_sensor_topics),
+                        float(cfg.get("round_max_age_s", 0.0) or 0.0),
+                        float(cfg.get("topic_discovery_interval_s", 5.0)))
+                else:
+                    self.sensor_consumer.subscribe(
+                        [cfg["sensor_topic_regex"]],
+                        on_assign=self._on_sensor_assign, on_revoke=self._on_sensor_revoke)
+                    self._subscribe_ts = time.time()
+                    logger.info(
+                        "SIL 订阅：%s（正则；启动时 broker 未返回任何 carla.*.edge_sensor，"
+                        "发现线程会在它出现后收敛到实名 Topic）", cfg["sensor_topic_regex"])
 
             # 控制回传：acks=1（高频低延迟，与仿真端 edge_sensor 同档）
             control_conf = load_conf(
@@ -590,6 +649,9 @@ class SilBridgeAgent:
         # V0.2.12：本线程判出新一轮后**不再触碰 consumer 句柄**——只排队 _pending_topic，
         # 订阅动作由 sil-sensor 线程执行（跨线程 subscribe 会卡死在 cimpl 句柄串行化锁）。
         threading.Thread(target=self.discovery_loop, name="sil-discovery", daemon=True).start()
+        # V0.3.9：自动巡航调度（只在 auto_start_cruise 开启且 client 建好时启动）
+        if self._cruise_client is not None:
+            threading.Thread(target=self.cruise_arm_loop, name="sil-arm", daemon=True).start()
         return True
 
     def kafka_loop(self) -> None:
@@ -785,6 +847,17 @@ class SilBridgeAgent:
             len(self._visible_sensor_topics), latest or "无",
             float(self.config.get("topic_discovery_interval_s", 5.0)))
 
+    def _is_stale_round(self, topic: str, now: Optional[float] = None) -> bool:
+        """常驻待命（V0.3.9）：该轮是否已超龄（视为已停写的历史轮）。
+
+        ``round_max_age_s <= 0`` 关闭本机制（内置默认）；时间戳解析不出不据此跳过。
+        """
+        max_age = float(self.config.get("round_max_age_s", 0.0) or 0.0)
+        if max_age <= 0.0 or not topic:
+            return False
+        age = topic_age_s(topic, now=now)
+        return age >= 0.0 and age > max_age
+
     def _discover_sensor_topic(self, defer_subscribe: bool = False) -> str:
         """收敛到 broker 上「最新一轮」的 ``carla.{sim_id}.edge_sensor``。
 
@@ -815,6 +888,21 @@ class SilBridgeAgent:
             if not latest or latest == self._sensor_topic:
                 self._note_round_wait(latest)
                 return latest
+            if self._is_stale_round(latest):
+                # V0.3.9 常驻待命：最新轮已超龄 = 停写的历史轮，不绑定也不退回正则
+                # 回放历史；保持当前订阅（通常为空）等仿真端下发新场景。
+                if self._stale_skip_logged != latest:
+                    self._stale_skip_logged = latest
+                    logger.info(
+                        "SIL 待命：最新轮 %s 已超龄（创建于 %.0fs 前 > %.0fs），视为已停写的"
+                        "历史轮，跳过不绑定；等仿真端下发新场景后由巡检每 %.0fs 自动实名接入"
+                        "（可见 %d 轮）",
+                        latest, topic_age_s(latest),
+                        float(self.config.get("round_max_age_s", 0.0) or 0.0),
+                        float(self.config.get("topic_discovery_interval_s", 5.0)),
+                        len(candidates))
+                self._note_round_wait(latest)
+                return self._sensor_topic
             previous = self._sensor_topic
             if defer_subscribe:
                 # V0.2.12：跨线程 subscribe 会永久卡在 cimpl 句柄串行化锁（现场活体栈），
@@ -827,6 +915,7 @@ class SilBridgeAgent:
                 return previous
             if not self._subscribe_topic(latest):
                 return previous
+            self._stale_skip_logged = ""
             logger.info(
                 "SIL 订阅收敛：%s（可见 %d 轮：%s）；只订最新一轮，历史轮次不再回放",
                 latest, len(candidates),
@@ -854,6 +943,7 @@ class SilBridgeAgent:
             return
         if not self._subscribe_topic(topic):
             return
+        self._stale_skip_logged = ""
         logger.info(
             "SIL 订阅收敛：%s（可见 %d 轮：%s）；只订最新一轮，历史轮次不再回放",
             topic, len(self._visible_sensor_topics),
@@ -912,6 +1002,35 @@ class SilBridgeAgent:
             stats["sim_id"], stats["scene_id"], stats["sensor_fresh"],
             stats["sensor_frames"], stats["control_frames"], self.limiter.dropped,
             self._discovery_round)
+
+    def _log_standby(self, now: float) -> None:
+        """常驻待命心跳（V0.3.9）：无会话时定期点名「车端已就绪，在等什么」。
+
+        车端不设超时等待：栈起来后随时接收仿真端下发的新场景。这条 INFO 让现场
+        一眼确认「待命是正常态」而不是卡死（与 10s「SIL 链路：无会话」互补）。
+        """
+        interval = float(self.config.get("standby_log_interval_s", 30.0) or 0.0)
+        if interval <= 0.0 or now - self._standby_last_ts < interval:
+            return
+        self._standby_last_ts = now
+        if self.session.active:
+            return
+        latest = latest_sensor_topic(self._visible_sensor_topics) \
+            if self._visible_sensor_topics else ""
+        age = topic_age_s(latest, now=now) if latest else -1.0
+        age_text = ("%.0fs 前" % age) if age >= 0.0 else "未知"
+        if self._sensor_topic:
+            sub_text = self._sensor_topic
+        elif self._visible_sensor_topics:
+            sub_text = "未订阅（等待新场景）"
+        else:
+            sub_text = "正则（等仿真端建主题）"
+        logger.info(
+            "SIL 待命：车端已就绪，随时接收仿真端下发的新场景，不设超时等待"
+            "（订阅=%s，可见 %d 轮，最新=%s（创建于 %s），巡检 #%d，自动巡航=%s）",
+            sub_text, len(self._visible_sensor_topics),
+            sim_id_from_topic(latest) or "-", age_text, self._discovery_round,
+            "开" if self.config.get("auto_start_cruise", False) else "关")
 
     def _publisher_audience(self) -> str:
         """各发布器的**下游订阅者数**（V0.3.6）——车端链路访问的直接取证。
@@ -1068,6 +1187,16 @@ class SilBridgeAgent:
                 "投递即可排除）；③ 仿真端尚未创建主题。", uptime)
             return
         if self._assigned_partitions == 0:
+            latest = latest_sensor_topic(self._visible_sensor_topics)
+            if latest and not self._sensor_topic and self._is_stale_round(latest, now):
+                logger.warning(
+                    "SIL 待命：启动 %.0fs 仍无会话；可见 %d 轮但最新轮 %s 已超龄（>%.0fs），"
+                    "按常驻待命策略未订阅历史轮。车端已就绪，等仿真端下发新场景后由巡检"
+                    "自动实名接入（巡检 #%d）。",
+                    uptime, len(self._visible_sensor_topics), latest,
+                    float(self.config.get("round_max_age_s", 0.0) or 0.0),
+                    self._discovery_round)
+                return
             logger.warning(
                 "SIL 自检：启动 %.0fs 仍无会话，已发现 %s 但 %.0fs 内未分配到分区。"
                 "该主题只有 1 个分区，同 group「%s-%s」下的第二个消费者会把分区独吞、"
@@ -1162,6 +1291,7 @@ class SilBridgeAgent:
                 last_health = now
                 self.report_health(now)
             self._tick_heartbeat(now)
+            self._log_standby(now)
             time.sleep(0.1)
 
     # ------------------------------------------------------------------
@@ -1205,6 +1335,139 @@ class SilBridgeAgent:
                         % (target, target))
             logger.warning("航点文件装载失败（不影响链路，但巡航仍用旧航点）：%s%s", exc, hint)
 
+    # ------------------------------------------------------------------
+    # 自动巡航（常驻无人值守，V0.3.9）
+    # ------------------------------------------------------------------
+    def _schedule_auto_start(self, sim_id: str) -> None:
+        """会话 boot 后安排自动调用 start_mapping_cruise（仅 auto_start_cruise 开启时）。
+
+        仿真端下发新场景（新 sim_id）后自动重新排队；同一 sim_id 只排一次。
+        """
+        if not bool(self.config.get("auto_start_cruise", False)):
+            return
+        if not sim_id:
+            return
+        delay = max(0.0, float(self.config.get("auto_start_delay_s", 2.0) or 0.0))
+        now = time.time()
+        with self._arm_lock:
+            if self._arm_target_sim == sim_id or self._arm_done_sim == sim_id:
+                return
+            self._arm_target_sim = sim_id
+            self._arm_done_sim = ""
+            self._arm_due_ts = now + delay
+            self._arm_attempts = 0
+        logger.info(
+            "SIL 自动巡航已排队：会话 sim_id=%s 建立，%.1fs 后调用 %s（最多 %d 次，间隔 %.1fs）",
+            sim_id, delay,
+            str(self.config.get("auto_start_service", "/auto_mission/start_mapping_cruise")),
+            int(self.config.get("auto_start_retries", 30) or 0),
+            float(self.config.get("auto_start_retry_interval_s", 1.0) or 0.0))
+
+    def _cancel_auto_start(self, sim_id: str) -> None:
+        """会话 stop：取消尚未完成的自动巡航与已完成标记（同一实例重连后重新 arm）。"""
+        with self._arm_lock:
+            if sim_id and self._arm_target_sim == sim_id:
+                self._arm_target_sim = ""
+            if sim_id and self._arm_done_sim == sim_id:
+                self._arm_done_sim = ""
+
+    def cruise_arm_loop(self) -> None:
+        """自动巡航调度线程：阻塞服务调用不拖慢 watchdog / 发现 / 消费。"""
+        while self.running:
+            try:
+                self._tick_auto_start(time.time())
+            except Exception as exc:  # noqa: BLE001  调度异常不得终止线程
+                logger.warning("SIL 自动巡航调度异常：%s", exc)
+            time.sleep(0.2)
+
+    def _make_trigger_request(self) -> Any:
+        srv_type = self._cruise_srv_type
+        if srv_type is None:
+            from std_srvs.srv import Trigger as srv_type  # noqa: PLC0415
+            self._cruise_srv_type = srv_type
+        return srv_type.Request()
+
+    def _call_start_service(self, client: Any, target: str) -> Any:
+        """调用 start_mapping_cruise，返回应答对象；未就绪/超时/异常返回 None。"""
+        timeout = max(0.5, float(
+            self.config.get("auto_start_service_timeout_s", 5.0) or 5.0))
+        try:
+            is_ready = getattr(client, "service_is_ready", None)
+            if callable(is_ready) and not is_ready():
+                return None
+            request = self._make_trigger_request()
+            future = client.call_async(request)
+            if future is None:
+                return None
+            deadline = time.time() + timeout
+            while not future.done() and time.time() < deadline:
+                time.sleep(0.05)
+            if not future.done():
+                logger.warning(
+                    "SIL 自动巡航：等待服务应答超时（%.1fs，sim_id=%s）", timeout, target)
+                return None
+            return future.result()
+        except Exception as exc:  # noqa: BLE001  服务异常只降级重试，不向外冒泡
+            logger.warning("SIL 自动巡航：服务调用异常（sim_id=%s）：%s", target, exc)
+            return None
+
+    def _tick_auto_start(self, now: float) -> bool:
+        """自动巡航状态机的一次推进：到期则调用服务，成功置完成，失败重试。"""
+        with self._arm_lock:
+            target = self._arm_target_sim
+            client = self._cruise_client
+            attempts = self._arm_attempts
+            due = self._arm_due_ts
+        if not target or client is None or now < due:
+            return False
+        stats = self.session.stats(now)
+        if not stats["active"] or stats["sim_id"] != target:
+            with self._arm_lock:
+                if self._arm_target_sim == target:
+                    self._arm_target_sim = ""
+            return False
+        service = str(self.config.get(
+            "auto_start_service", "/auto_mission/start_mapping_cruise"))
+        resp = self._call_start_service(client, target)
+        if resp is not None and bool(getattr(resp, "success", False)):
+            message = str(getattr(resp, "message", "") or "")
+            with self._arm_lock:
+                self._arm_done_sim = target
+                if self._arm_target_sim == target:
+                    self._arm_target_sim = ""
+                self._arm_attempts = attempts + 1
+            logger.info(
+                "SIL 自动巡航：调用 %s 成功（sim_id=%s，第 %d 次尝试）%s",
+                service, target, attempts + 1, ("：%s" % message) if message else "")
+            return True
+        attempts += 1
+        with self._arm_lock:
+            self._arm_attempts = attempts
+        max_retries = int(self.config.get("auto_start_retries", 30) or 0)
+        if max_retries > 0 and attempts >= max_retries:
+            with self._arm_lock:
+                if self._arm_target_sim == target:
+                    self._arm_target_sim = ""
+            logger.warning(
+                "SIL 自动巡航：连续 %d 次未能调用 %s（sim_id=%s）——车端链路仍在线，"
+                "请手动执行 ros2 service call %s std_srvs/srv/Trigger",
+                attempts, service, target, service)
+            return False
+        retry_interval = max(
+            0.2, float(self.config.get("auto_start_retry_interval_s", 1.0) or 0.0))
+        with self._arm_lock:
+            if self._arm_target_sim == target:
+                self._arm_due_ts = now + retry_interval
+        if resp is None:
+            reason = "服务未就绪/应答超时"
+        else:
+            reason = "服务返回失败：%s" % (
+                str(getattr(resp, "message", "") or "success=false"))
+        logger.warning(
+            "SIL 自动巡航调用未成功（第 %d/%s 次，sim_id=%s）：%s",
+            attempts, max_retries if max_retries > 0 else "∞", target, reason)
+        return False
+
     def on_message(self, raw: Any, topic: str,
                    frame_ts: Optional[float] = None) -> None:
         """处理一条上行信封（会话帧先于准入判定，迟到帧也必须按序执行）。
@@ -1238,9 +1501,11 @@ class SilBridgeAgent:
                                 stats["watchdog_ms"])
                     self._last_ego = None
                     self._apply_map_waypoints(stats["map_id"])
+                    self._schedule_auto_start(sim_id)
             elif phase == "stop":
                 self._boot_logged_sim = ""       # 同一实例重连时重新报「会话开始」
                 logger.info("SIL 会话结束：sim_id=%s（补一帧零速后停发）", self.session.sim_id)
+                self._cancel_auto_start(self.session.sim_id)
                 self._flush_stop_zero()
                 # 轮次已终结：若它只活了星秒，几乎必然是启动顺序问题（V0.2.8）
                 self._warn_short_lived_round(time.time(), "stop 帧")
@@ -1599,6 +1864,9 @@ class SilBridgeAgent:
             return
         now = time.time() if now is None else now
         stats = self.session.stats(now)
+        with self._arm_lock:
+            arm_target = self._arm_target_sim or ""
+            cruise_started = self._arm_done_sim or ""
         payload = {
             "vehicle_id": self.vehicle_id,
             "timestamp": int(now),
@@ -1613,6 +1881,12 @@ class SilBridgeAgent:
                     "stale_episodes": stats["stale_episodes"],
                     "send_errors": self._send_errors,
                     "publish_errors": self._publish_errors,
+                    # V0.3.9：常驻待命/自动接入可观测字段（向后兼容追加）
+                    "standby": not stats["active"],
+                    "visible_rounds": len(self._visible_sensor_topics),
+                    "auto_start_cruise": bool(self.config.get("auto_start_cruise", False)),
+                    "arm_target_sim": arm_target,
+                    "cruise_started_sim": cruise_started,
                 },
             },
         }
@@ -1658,8 +1932,10 @@ class SilBridgeAgent:
         # **不要把它挪回这里**：挪回来就等于线程先起、标志后置，消费/看门狗/投递
         # 三个循环会瞬间退出（V0.2.6 回归点，test_init_kafka_sets_running_before_workers
         # 守着它）。
-        logger.info("SIL Bridge Agent 启动：vehicle_id=%s watchdog=%dms（等待仿真 session boot 帧）",
-                    self.vehicle_id, self.config.get("watchdog_ms", 500))
+        logger.info(
+            "SIL Bridge Agent 启动：vehicle_id=%s watchdog=%dms（常驻待命：随时接收仿真端"
+            "下发的场景，不设超时等待，等待 session boot 帧）",
+            self.vehicle_id, self.config.get("watchdog_ms", 500))
         try:
             while self.running:
                 time.sleep(0.5)

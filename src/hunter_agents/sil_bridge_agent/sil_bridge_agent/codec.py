@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import json
 import math
 import re
@@ -243,6 +244,30 @@ def latest_sensor_topic(topics: Iterable[str]) -> str:
     return max(candidates, key=lambda t: (sim_id_stamp(sim_id_from_topic(t)), t))
 
 
+def topic_age_s(topic: str, now: Optional[float] = None) -> float:
+    """从 ``carla.{sim_id}.edge_sensor`` 内嵌时间戳估算「这一轮创建至今」秒数。
+
+    常驻待命策略（V0.3.9）用它区分「还在写的当轮」与「已停写的历史轮」：
+    最新轮的年龄超过阈值就不绑定，也不退回正则回放历史，等仿真端下发新场景
+    后由巡检自动实名接入。
+
+    sim_id 时间戳由仿真机按**本地或 UTC** 生成，车端时区未必一致，故做双时区
+    解释（``time.mktime`` 本地 / ``calendar.timegm`` UTC）取更年轻者；结果 clamp
+    >=0。解析不出时间戳返回 -1.0（调用方视为未知，不据此跳过）。
+    """
+    stamp = sim_id_stamp(sim_id_from_topic(str(topic or "")))
+    if not stamp:
+        return -1.0
+    try:
+        parsed = time.strptime(stamp, "%Y%m%d%H%M%S")
+        t_local = time.mktime(parsed)
+        t_utc = float(calendar.timegm(parsed))
+    except (ValueError, OverflowError):
+        return -1.0
+    now_ts = time.time() if now is None else float(now)
+    return max(0.0, min(now_ts - t_local, now_ts - t_utc))
+
+
 # ---------------------------------------------------------------------------
 # 各流 payload 解码（输出已在 ROS 系）
 # ---------------------------------------------------------------------------
@@ -422,7 +447,7 @@ __all__ = [
     "euler_to_quaternion", "carla_pose_to_ros_quaternion",
     "decode_envelope", "envelope_payload", "envelope_meta",
     "session_phase", "session_sim_id", "sim_id_from_topic",
-    "sim_id_stamp", "sensor_topic_candidates", "latest_sensor_topic",
+    "sim_id_stamp", "sensor_topic_candidates", "latest_sensor_topic", "topic_age_s",
     "decode_imu", "decode_ego_state", "decode_depth",
     "flip_lidar_payload", "decode_lidar_points", "decode_rgb",
     "build_control_frame",

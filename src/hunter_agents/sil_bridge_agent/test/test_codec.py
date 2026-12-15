@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import json
 import math
 import os
 import struct
 import sys
+import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -202,6 +204,32 @@ def test_latest_sensor_topic_picks_newest_round() -> None:
     legacy = ["carla.sim-legacy-a.edge_sensor", "carla.sim-legacy-b.edge_sensor"]
     assert codec.latest_sensor_topic(legacy) == "carla.sim-legacy-b.edge_sensor"
 
+
+# ---------------------------------------------------------------------------
+# 轮次年龄：常驻待命区分「当轮」与「停写的历史轮」（V0.3.9）
+# ---------------------------------------------------------------------------
+def test_topic_age_rejects_topics_without_stamp() -> None:
+    """解析不出 14 位时间戳返回 -1.0（调用方不得据此跳过，视为未知）。"""
+    assert codec.topic_age_s("carla.SIM-001.edge_sensor") == -1.0
+    assert codec.topic_age_s("carla.edge_sensor") == -1.0
+    assert codec.topic_age_s("") == -1.0
+    assert codec.topic_age_s("carla.sim-2026120311212-x.edge_sensor") == -1.0
+
+
+def test_topic_age_dual_timezone_and_clamp() -> None:
+    """仿真机本地/UTC 两种生成口径都解释，取更年轻年龄；未来时间戳钳到 0。"""
+    stamp = "20261215055706"
+    topic = "carla.sim-%s-9e5c543c.edge_sensor" % stamp
+    parsed = time.strptime(stamp, "%Y%m%d%H%M%S")
+    t_local = time.mktime(parsed)
+    t_utc = float(calendar.timegm(parsed))
+    now = t_utc + 7 * 86400.0
+    expected = max(0.0, min(now - t_local, now - t_utc))
+    assert abs(codec.topic_age_s(topic, now=now) - expected) < 1e-6
+    # 无论车端时区如何（最大时区偏移 ≤14h），7 天前的轮次都必须判为超龄
+    assert codec.topic_age_s(topic, now=now) > 900.0
+    # 时间戳晚于 now（时钟漂移/未来轮）：不得返回负年龄
+    assert codec.topic_age_s(topic, now=t_utc - 100.0) == 0.0
 
 # ---------------------------------------------------------------------------
 # IMU / ego_state

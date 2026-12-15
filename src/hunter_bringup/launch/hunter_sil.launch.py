@@ -6,6 +6,11 @@ r"""hunter_sil.launch.py — HunterEdge 真 SIL 模式整栈启动（V0.1.38）�
 改由 sil_bridge_agent 把 CARLA 仿真传感器经 Kafka 注入到**同一批 ROS 话题**，
 全栈（感知 → 融合 → 决策 → auto_mission）照常运行，产出的 /cmd_vel 再经桥接回传仿真。
 
+V0.1.39：车端常驻待命——本 launch 起栈即等仿真端下发场景（不设超时等待）：
+sil_bridge 用 round_max_age_s 跳过超龄旧轮、新场景出现后自动实名接入；
+会话 boot 后由桥接 auto_start_cruise 自动调 start_mapping_cruise，无需人工卡时机。
+可选录包：`record_bag:=true` 用 rosbag2 录制关键话题（供回放回归 / 取证）。
+
     CARLA → HunterSim EdgeLinkRuntime → Kafka carla.{sim_id}.edge_sensor
       → sil_bridge_agent → /lidar_points /camera/camera/... /imu/data
                            /chassis/state /localization/odom /Odometry + TF
@@ -73,10 +78,11 @@ TF/消息滤波器判为远古消息全量丢弃）。
 ⚠ 实车模式严禁启用本 launch 与 sil-bridge.service（会与真实驱动/底盘抢话题）。
 """
 import os
+import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, GroupAction,
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, GroupAction,
                             IncludeLaunchDescription, LogInfo, OpaqueFunction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -138,6 +144,10 @@ def generate_launch_description():
             'use_health_monitor', default_value='false',
             description='默认关闭：SIL 无 CAN，health_monitor 会报 CRITICAL → '
                         'auto_mission mapping_paused_ 永久暂停巡航'),
+        DeclareLaunchArgument(
+            'record_bag', default_value='false',
+            description='可选：rosbag2 录制关键话题（/cmd_vel /chassis/state /Odometry 等），'
+                        '输出目录 HUNTER_SIL_BAG_DIR（默认 /tmp/hunter_sil_bags）'),
     ]
 
     def local_src(*parts):
@@ -263,12 +273,28 @@ def generate_launch_description():
         pkg_src('health_monitor', 'launch', 'health_monitor.launch.py'),
         condition=IfCondition(use_health_monitor))
 
+    def _optional_rosbag(context, *args, **kwargs):
+        enabled = str(context.launch_configurations.get('record_bag', 'false')).strip().lower()
+        if enabled not in ('1', 'true', 'yes', 'on'):
+            return []
+        bag_root = os.environ.get('HUNTER_SIL_BAG_DIR', '/tmp/hunter_sil_bags')
+        bag_dir = os.path.join(bag_root, 'sil_' + time.strftime('%Y%m%d_%H%M%S'))
+        return [ExecuteProcess(
+            cmd=['ros2', 'bag', 'record', '-o', bag_dir,
+                 '/cmd_vel', '/chassis/state', '/Odometry',
+                 '/perception/fused_objects', '/planning/behavior_state'],
+            output='screen',
+        )]
+
+    rosbag_record = OpaqueFunction(function=_optional_rosbag)
+
     banner = LogInfo(msg=(
         '\n'
         '════════════ HunterEdge 真 SIL 模式（被测全栈 = 实车同一套） ════════════\n'
         '  · 输入：sil_bridge_agent ← Kafka carla.{sim_id}.edge_sensor（CARLA 传感器）\n'
         '  · 定位：仿真真值（/localization/odom + /Odometry + odom/map TF），不启 LIO/EKF\n'
         '  · 输出：/cmd_vel → Kafka carla.{sim_id}.edge_control → 仿真自车\n'
+        '  · 常驻待命：随时接收下发场景，不设超时等待；会话 boot 后自动巡航\n'
         '  · 不启动：传感器驱动 / CAN / fast_lio2 / EKF / NDT / Nav2 / safety_guard / rviz2\n'
         '  启动巡航：ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger\n'
         '  车不动排查：/chassis/state 新鲜? → behavior.mode=AUTO? → /Odometry 新鲜?\n'
@@ -287,4 +313,5 @@ def generate_launch_description():
         data_agent,
         command_agent,
         health_monitor,
+        rosbag_record,
     ])

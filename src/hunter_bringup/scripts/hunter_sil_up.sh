@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.8）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.9）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -14,12 +14,12 @@
 #
 # 用法
 # ----
-#   bash hunter_sil_up.sh                 # 等当轮主题 → 起栈 → 会话建立后自动发起巡航 → 验证 /cmd_vel
+#   bash hunter_sil_up.sh                 # 常驻待命：起栈 → 随时接收下发场景 → 自动巡航 → 验证
 #   bash hunter_sil_up.sh --no-arm        # 只起栈（想手动遥控建图时用）
 #   bash hunter_sil_up.sh --no-verify     # 跳过 /cmd_vel 频率验证
-#   bash hunter_sil_up.sh --no-wait-round # 跳过「等当轮主题」闸门（仿真侧确认已起时应急）
+#   bash hunter_sil_up.sh --wait-round    # 显式等当轮主题（默认不等：车端不设超时等待）
 #   bash hunter_sil_up.sh --no-clean      # 不清上一轮残留的 sil_bridge（默认会清）
-#   bash hunter_sil_up.sh --allow-stale-round  # ⓪ 放行超龄旧轮（确知旧轮仍在写时应急）
+#   bash hunter_sil_up.sh --allow-stale-round  # ⓪ 显式等轮模式放行超龄旧轮（应急）
 #   HUNTER_SIL_AUTO_ARM=0 bash hunter_sil_up.sh   # 等价 --no-arm
 #
 #   每轮末尾有两道「速度对账」闸门（V0.2.20）：③a 回显节点自报的直行速度上限，
@@ -59,14 +59,21 @@
 #   当**本机本地时**解析，而仿真端写的是 **UTC**（`sim-20261215024711` ↔ 本地 10:47:11）
 #   ⇒ 当轮新主题被算成 8h 前（“创建于 28921s 前”）而遭 --max-age 900 阻断，仿真在跑新轮、
 #   车端却一直卡在⓪。本版双解释（本地/UTC）取更年轻者，两边任意时区都不误判。
+#   V0.3.9 车端常驻待命（2026-12-15 现场）：原版 ⓪ 等当轮 300s + ② 等会话 300s，超时即 die，
+#   与「车端常驻、仿真随时下发场景」相反（现场前 13 次只见超龄旧轮白耗 60s 才放行）。
+#   本版默认**不做超时等待**：起栈即待命（轮次超龄由桥接 round_max_age_s 跳过不绑定，
+#   新场景出现后自动实名接入）；主循环监听新「SIL 会话开始：」锚点自动执行巡航+校验；
+#   会话 boot 后桥接 auto_start_cruise 自行调 start_mapping_cruise（脚本兜底不双发）。
+#   无会话每 30s 打印待命心跳；`--wait-round` 保留显式等当轮兼容，`--no-wait-round` 保留兼容。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
 #   HUNTER_WS_PREFIX    colcon install 目录（默认 ~/HunterEdge/install）
 #   HUNTER_ROS_SETUP    ROS2 setup.bash（默认 /opt/ros/humble/setup.bash）
 #   HUNTER_SIL_LOG      launch 日志（默认 /tmp/hunter_sil_up.log）
-#   HUNTER_SIL_BOOT_TIMEOUT  等「SIL 会话开始」的秒数（默认 300；仿真端还没起会一直等）
-#   HUNTER_SIL_ROUND_TIMEOUT ⓪ 等当轮 carla.*.edge_sensor 出现的秒数（默认 300）
+#   HUNTER_SIL_BOOT_TIMEOUT  仅 --wait-round 显式等会话模式有效（默认 300）；
+#                            常驻待命模式不设超时等待
+#   HUNTER_SIL_ROUND_TIMEOUT 仅 --wait-round 显式等当轮有效（默认 300）
 #   HUNTER_SIL_ROUND_MAX_AGE ⓪ 最新轮 sim_id 时间戳允许的最大年龄（默认 900s，超出默认阻断；
 #                           确知旧轮仍在写时用 --allow-stale-round 放行）
 #   HUNTER_SIL_ARM_DELAY     会话建立后等多少秒再发起巡航（默认 2；留给 TF/odom 起来）
@@ -90,8 +97,8 @@
 #   HUNTER_SIL_DETAIL_LINES  ⑦ 明细块最多回显几行（默认 14，即一组完整窗口）
 #
 # ⚠ 纪律
-#   · **先起仿真、确认当轮 carla.{sim_id}.edge_sensor 已创建，再跑本脚本**。
-#     反过来会先绑定到 broker 上"字典序最新"的旧轮（V0.2.8 起会有「旧轮警示」WARN 点名）。
+#   · **车端常驻待命（V0.3.9）**：起栈后不设超时等待，随时接收仿真端下发的新场景；
+#     不需要「先起仿真再跑脚本」（旧版踩坑）。若确实要先等到当轮主题再起栈，用 `--wait-round`。
 #   · **同一时刻只允许一个 sil_bridge**（V0.2.14）：carla.*.edge_sensor 只有 1 个分区，
 #     同 group 的第二个消费者会把分区独吞、后者永久静默空转。本脚本起栈前会清上一轮残留，
 #     并以 EXIT trap 收尾，失败退出也不再留孤儿进程。
@@ -190,7 +197,7 @@ ARM_RETRIES="${HUNTER_SIL_ARM_RETRIES:-15}"
 WAYPOINTS_ACTIVE="${HUNTER_SIL_WAYPOINTS:-/etc/hunter/sil_waypoints.yaml}"
 do_arm="${HUNTER_SIL_AUTO_ARM:-1}"
 do_verify=1
-do_wait_round=1
+do_wait_round=0   # V0.3.9：默认常驻待命不等轮（--wait-round 显式开启）
 do_clean=1
 round_allow_stale=0
 
@@ -198,6 +205,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --no-arm)     do_arm=0; shift ;;
     --no-verify)  do_verify=0; shift ;;
+    --wait-round) do_wait_round=1; shift ;;
     --no-wait-round) do_wait_round=0; shift ;;
     --no-clean)   do_clean=0; shift ;;
     --allow-stale-round) round_allow_stale=1; shift ;;
@@ -225,8 +233,9 @@ num_eq() {
   awk -v a="$1" -v b="$2" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(d<1e-6)}'
 }
 
-log "════════ HunterEdge 真 SIL 编排（先等当轮 → 起栈 → 自动巡航）════════"
-[ "$do_arm" -eq 1 ] && log "  · 会话建立 ${ARM_DELAY}s 后自动调用 /auto_mission/start_mapping_cruise" \
+log "════════ HunterEdge 真 SIL 编排（常驻待命 → 起栈 → 自动接入/自动巡航）════════"
+log "  · 车端不设超时等待：栈起即待命，随时接收仿真端下发的新场景"
+[ "$do_arm" -eq 1 ] && log "  · 会话建立后自动调用 /auto_mission/start_mapping_cruise（桥接 auto_start_cruise + 脚本兜底）" \
                      || log "  · --no-arm：只起栈，不自动发起巡航"
 
 # ---- 运行环境 ----
@@ -314,7 +323,7 @@ if [ "$do_wait_round" -eq 1 ]; then
   if [ ! -f "$PROBE" ]; then
     warn "⓪ 未找到 $PROBE，跳过当轮主题闸门（请确认 scripts 目录完整安装）"
   else
-    log "⓪ 等当轮 carla.*.edge_sensor 出现（超时 ${ROUND_TIMEOUT}s；--no-wait-round 可跳过）"
+    log "⓪ 等当轮 carla.*.edge_sensor 出现（显式 --wait-round，超时 ${ROUND_TIMEOUT}s）"
     probe_args=(--timeout "$ROUND_TIMEOUT" --max-age "$ROUND_MAX_AGE")
     if [ "$round_allow_stale" -eq 1 ]; then
       probe_args+=(--allow-stale)
@@ -330,7 +339,7 @@ if [ "$do_wait_round" -eq 1 ]; then
     esac
   fi
 else
-  log "⓪ --no-wait-round：跳过当轮主题闸门"
+  log "⓪ 常驻待命：不等轮主题，起栈后随时接收仿真端下发的新场景（桥接 round_max_age_s 跳过超龄旧轮自动接入）"
 fi
 
 # ---- ⑥ SIL 链路断流闸门（V0.3.0 引入；V0.3.1 抽成函数 + 全程判三次；V0.3.2 加「收尾断流」分档）----
@@ -736,87 +745,86 @@ trap 'gate6_link_check "中断收尾"; gate7_data_check "中断收尾"; exit 130
 
 sleep 3
 kill -0 "$LAUNCH_PID" 2>/dev/null || { tail -n 40 "$LOG_FILE"; die "ros2 launch 启动即退出（上面是日志尾部）" ; }
-log "① 栈已起（pid=$LAUNCH_PID），等待「SIL 会话开始」锚点（超时 ${BOOT_TIMEOUT}s）"
-log "   提示：若一直等不到，说明仿真端还没建当轮主题；先起仿真再跑本脚本可一次命中"
-
-# ---- ② 等会话锚点（桥接绑定当轮 sim_id 并收到 boot 帧）----
-waited=0
-old_round_warned=0
-while [ "$waited" -lt "$BOOT_TIMEOUT" ]; do
-  if grep -q "SIL 会话开始" "$LOG_FILE" 2>/dev/null; then
-    break
-  fi
-  kill -0 "$LAUNCH_PID" 2>/dev/null || { tail -n 40 "$LOG_FILE"; die "等待会话期间 ros2 launch 退出"; }
-  # 「旧轮警示」= 启动瞬间绑到了已停写的旧轮，点名给现场（V0.2.8）；只提醒一次
-  if [ "$old_round_warned" -eq 0 ] && grep -q "SIL 旧轮警示" "$LOG_FILE" 2>/dev/null; then
-    old_round_warned=1
-    warn "桥接先绑到了旧轮（见日志「SIL 旧轮警示」）：巡检会自行收敛到当轮，继续等待"
-  fi
-  sleep 1
-  waited=$((waited + 1))
-done
-if ! grep -q "SIL 会话开始" "$LOG_FILE" 2>/dev/null; then
-  warn "已等 ${BOOT_TIMEOUT}s 仍无会话；日志尾部："
-  tail -n 20 "$LOG_FILE"
-  if [ -n "$(sil_procs)" ]; then
-    warn "当前 sil_bridge 进程（多于 1 个即同组抢分区，本次必然空转）："
-    sil_procs | sed 's/^/        /' >&2
-  fi
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sil-bridge 2>/dev/null; then
-    warn "另有 systemd 单元 sil-bridge 在跑：sudo systemctl stop sil-bridge 后重跑"
-  fi
-  die "未建立 SIL 会话：① 仿真实例在做「真 SIL」且当轮 carla.{sim_id}.edge_sensor 已创建；② pgrep -af sil_bridge 只应有一个" 2
-fi
-
-SIM_LINE="$(grep -m1 "SIL 会话开始" "$LOG_FILE")"
-log "② 会话已建立：${SIM_LINE#*SIL 会话开始：}"
-
-# ---- ③ 自动发起巡航（把仿真端的 30s 首帧控制窗口从人工时机中解耦）----
 if [ "$do_arm" -eq 1 ]; then
-  log "   ${ARM_DELAY}s 后发起 mapping 巡航…"
-  sleep "$ARM_DELAY"
-  armed=0
-  i=1
-  while [ "$i" -le "$ARM_RETRIES" ]; do
-    # ⚠ V0.2.15：服务调用必须带超时。2026-12-07 两次现场编排都停在
-    #   「2s 后发起 mapping 巡航…」之后毫无输出——`ros2 service call` 在服务端不响应时
-    #   **永久阻塞**，脚本既不打印 ③ 也不做 ④ 验收，现场看着就像卡死（与 /cmd_vel 断流
-    #   同时出现，因为两者指向同一个阻塞的 auto_mission 主循环）。
-    out="$(timeout 10 ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger 2>&1)"
-    svc_rc=$?
-    if [ "$svc_rc" -eq 124 ]; then
-      # V0.2.17：先判节点死活，再谈“主循环卡住”。2026-12-08 现场：auto_mission_node 在
-      #   start_mapping_cruise 的热重载里崩掉（std::out_of_range），服务随进程一起消失，
-      #   之后每次 `ros2 service call` 都在 wait_for_service 里空等满 10s，15 次共耗 180s——
-      #   远超仿真端 30s 判死窗口，等于把整轮仿真耗光才报“巡航始终未发起”。
-      died_line="$(grep -E 'process has died' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)"
-      case "$died_line" in
-        *auto_mission*)
-          warn "   auto_mission_node 已崩溃，重试无意义（日志摘录）："
-          grep -n -E 'auto_mission|terminate|what\(\)' "$LOG_FILE" 2>/dev/null |
-            tail -n 12 | sed 's/^/        /' >&2 || true
-          die "auto_mission_node 起栈后崩溃：先修上面 terminate/what() 指出的异常，再重跑本脚本" 4
-          ;;
-      esac
-      warn "   巡航服务 10s 无响应（第 ${i}/${ARM_RETRIES} 次）：auto_mission 主循环可能已卡住"
-      warn "   取证：pgrep -af auto_mission_node（空=节点已退出）；ros2 service list | grep auto_mission"
-      sleep 2
-      i=$((i + 1))
-      continue
-    fi
-    if printf '%s' "$out" | grep -q "success=True"; then
-      armed=1
-      log "③ 巡航已发起（第 ${i} 次尝试）"
-      break
-    fi
-    warn "   巡航发起失败（第 ${i}/${ARM_RETRIES} 次）：$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
-    sleep 2
-    i=$((i + 1))
-  done
-  [ "$armed" -eq 1 ] || warn "巡航始终未发起：手动执行 ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger"
+  log "① 栈已起（pid=$LAUNCH_PID），常驻待命：不设超时等待，随时接收仿真端下发的新场景"
+  log "   会话建立后自动发起巡航（桥接 auto_start_cruise 先行，脚本兜底不双发）"
 else
-  log "③ --no-arm：跳过自动巡航"
+  log "① 栈已起（pid=$LAUNCH_PID），常驻待命：不设超时等待（--no-arm：不自动发起巡航）"
 fi
+
+# ---- ② 单会话编排：自动巡航 + 四道验收（每次新「SIL 会话开始：」锚点调用一次）----
+arm_and_verify() {
+  local sim_line="$1"
+  local sim_id map_id armed=0 bridge_armed=0 i=1 out svc_rc died_line started_line
+  local node_speed="" file_speed="" want_speed="" TEMPLATE_YAML=""
+  local cand pkg_prefix fix_list f expr hz_out bs
+  sim_id="$(printf '%s' "$sim_line" | sed -n 's/.*sim_id=\([^[:space:]]*\).*/\1/p')"
+  map_id="$(printf '%s' "$sim_line" | sed -n 's/.*[[:space:]]map=\([^[:space:]]*\).*/\1/p')"
+
+  # ---- ③ 自动发起巡航（把仿真端的 30s 首帧控制窗口从人工时机中解耦）----
+  if [ "$do_arm" -eq 1 ]; then
+    log "   ${ARM_DELAY}s 后发起 mapping 巡航（sim_id=${sim_id:-?}）…"
+    sleep "$ARM_DELAY"
+    # V0.3.9：桥接 auto_start_cruise 已开启时它会自行调用 start_mapping_cruise（锚点：
+    #   「SIL 自动巡航已排队」/「SIL 自动巡航：调用 … 成功」）。先等它落地，成功则
+    #   不重复调用，避免双发 start；未开启或失败时由脚本兜底重试。
+    bridge_armed=0
+    if grep -qE "SIL 自动巡航已排队|SIL 自动巡航：调用 .* 成功" "$LOG_FILE" 2>/dev/null; then
+      for _ in $(seq 1 16); do
+        if grep -E "SIL 自动巡航：调用 .* 成功" "$LOG_FILE" 2>/dev/null | tail -n 1 \
+            | grep -q "sim_id=${sim_id}"; then
+          bridge_armed=1; break
+        fi
+        grep -q "自动巡航已启动" "$LOG_FILE" 2>/dev/null && { bridge_armed=1; break; }
+        sleep 0.5
+      done
+    fi
+    if [ "$bridge_armed" -eq 1 ]; then
+      armed=1
+      log "③ 巡航已发起（桥接自动巡航，sim_id=${sim_id}）"
+    else
+      i=1
+      while [ "$i" -le "$ARM_RETRIES" ]; do
+        # ⚠ V0.2.15：服务调用必须带超时。2026-12-07 两次现场编排都停在
+        #   「2s 后发起 mapping 巡航…」之后毫无输出——`ros2 service call` 在服务端不响应时
+        #   **永久阻塞**，脚本既不打印 ③ 也不做 ④ 验收，现场看着就像卡死（与 /cmd_vel 断流
+        #   同时出现，因为两者指向同一个阻塞的 auto_mission 主循环）。
+        out="$(timeout 10 ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger 2>&1)"
+        svc_rc=$?
+        if [ "$svc_rc" -eq 124 ]; then
+          # V0.2.17：先判节点死活，再谈“主循环卡住”。2026-12-08 现场：auto_mission_node 在
+          #   start_mapping_cruise 的热重载里崩掉（std::out_of_range），服务随进程一起消失，
+          #   之后每次 `ros2 service call` 都在 wait_for_service 里空等满 10s，15 次共耗 180s——
+          #   远超仿真端 30s 判死窗口，等于把整轮仿真耗光才报“巡航始终未发起”。
+          died_line="$(grep -E 'process has died' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)"
+          case "$died_line" in
+            *auto_mission*)
+              warn "   auto_mission_node 已崩溃，重试无意义（日志摘录）："
+              grep -n -E 'auto_mission|terminate|what\(\)' "$LOG_FILE" 2>/dev/null |
+                tail -n 12 | sed 's/^/        /' >&2 || true
+              die "auto_mission_node 起栈后崩溃：先修上面 terminate/what() 指出的异常，再重跑本脚本" 4
+              ;;
+          esac
+          warn "   巡航服务 10s 无响应（第 ${i}/${ARM_RETRIES} 次）：auto_mission 主循环可能已卡住"
+          warn "   取证：pgrep -af auto_mission_node（空=节点已退出）；ros2 service list | grep auto_mission"
+          sleep 2
+          i=$((i + 1))
+          continue
+        fi
+        if printf '%s' "$out" | grep -q "success=True"; then
+          armed=1
+          log "③ 巡航已发起（第 ${i} 次尝试）"
+          break
+        fi
+        warn "   巡航发起失败（第 ${i}/${ARM_RETRIES} 次）：$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+        sleep 2
+        i=$((i + 1))
+      done
+      [ "$armed" -eq 1 ] || warn "巡航始终未发起：手动执行 ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger"
+    fi
+  else
+    log "③ --no-arm：跳过自动巡航"
+  fi
 
 # ---- ③a 回显节点实际吃到的直行速度上限（日志锚点）----
 # V0.2.20：cruise_* 是 gen_sil_waypoints.py 在**生成时**烧进 sil_waypoints_<Map>.yaml 的
@@ -863,7 +871,6 @@ fi
 #     模板（期望） ≠ 车端 yaml（实际被 launch 读取） → 改生成器/模板但没重新生成部署；
 #     车端 yaml    ≠ ③a 日志（节点真正吃到的）     → 交给 ⑤b：V0.2.21 前是“重启也没用”（见下）。
 log "⑤ 巡航速度自检（活动 yaml vs 仓库模板 vs 节点）"
-MAP_ID="$(printf '%s' "$SIM_LINE" | sed -n 's/.*[[:space:]]map=\([^[:space:]]*\).*/\1/p')"
 TEMPLATE_YAML=""
 for cand in "$SCRIPT_DIR/../config/sil_waypoints.example.yaml" \
             "$SCRIPT_DIR/../../share/hunter_bringup/config/sil_waypoints.example.yaml"; do
@@ -895,8 +902,8 @@ elif [ -n "$want_speed" ]; then
   warn "     以下命令可直接复制执行（改完重发 start_mapping_cruise 即生效，不需重启节点）："
   # d 目录是源头（boot 会按 map_id 用它覆盖活动文件），两边都要改才能长期一致
   fix_list="$WAYPOINTS_ACTIVE"
-  if [ -n "$MAP_ID" ] && [ -f "/etc/hunter/sil_waypoints.d/sil_waypoints_${MAP_ID}.yaml" ]; then
-    fix_list="/etc/hunter/sil_waypoints.d/sil_waypoints_${MAP_ID}.yaml
+  if [ -n "$map_id" ] && [ -f "/etc/hunter/sil_waypoints.d/sil_waypoints_${map_id}.yaml" ]; then
+    fix_list="/etc/hunter/sil_waypoints.d/sil_waypoints_${map_id}.yaml
 $WAYPOINTS_ACTIVE"
   fi
   echo
@@ -943,16 +950,64 @@ if [ "$do_arm" -eq 1 ] && [ -n "${node_speed:-}" ]; then
 fi
 
 # ---- ⑥ 起栈后首判（整轮正常结束与 Ctrl+C 中断收尾还会各判一次，见 gate6_link_check）----
-gate6_link_check "起栈后首判"
-# ---- ⑦ 车端数据处理明细：此时通常只有 1 个窗口，属正常（V0.3.6）----
-gate7_data_check "起栈后首判"
+  gate6_link_check "起栈后首判"
+  # ---- ⑦ 车端数据处理明细：此时通常只有 1 个窗口，属正常（V0.3.6）----
+  gate7_data_check "起栈后首判"
+}
 
 log "════ 编排完成：栈由本脚本托管（日志见 $LOG_FILE，Ctrl+C 优雅退出）════"
+log "车端已常驻待命：不设超时等待，仿真端随时下发场景即可自动接入 + 自动巡航"
 log "后续手动命令："
 log "  启动/重启巡航  ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger"
 log "  停止巡航      ros2 service call /auto_mission/stop_mapping_cruise std_srvs/srv/Trigger"
 log "  跟踪日志      tail -f $LOG_FILE"
 
+# ---- ② 常驻待命主循环（V0.3.9：不设超时等待，随时接收仿真端下发的新场景）----
+# 旧版 ⓪ 等当轮 300s + ② 等会话 300s，超时即 die；本版起栈即待命，主循环监听
+# 新「SIL 会话开始：sim_id=」锚点，每出现一次新会话就执行一轮 arm_and_verify。
+# 无会话时每 30s 打一条待命心跳（附桥接「SIL 待命：」/「SIL 链路：无会话」最新行）。
+last_arm_ln=0
+old_round_warned=0
+last_beat_ts="$(date +%s)"
+if [ "$do_wait_round" -eq 1 ]; then
+  waited=0
+  while [ "$waited" -lt "$BOOT_TIMEOUT" ]; do
+    grep -q "SIL 会话开始：" "$LOG_FILE" 2>/dev/null && break
+    kill -0 "$LAUNCH_PID" 2>/dev/null || { tail -n 40 "$LOG_FILE"; die "等待会话期间 ros2 launch 退出"; }
+    sleep 1
+    waited=$((waited + 1))
+  done
+  grep -q "SIL 会话开始：" "$LOG_FILE" 2>/dev/null \
+    || die "未建立 SIL 会话（--wait-round 超时 ${BOOT_TIMEOUT}s）：① 仿真实例在做「真 SIL」且当轮 carla.{sim_id}.edge_sensor 已创建；② pgrep -af sil_bridge 只应有一个" 2
+fi
+while kill -0 "$LAUNCH_PID" 2>/dev/null; do
+    anchor_ln="$(grep -n "SIL 会话开始：sim_id=" "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d: -f1)"
+    if [ -n "${anchor_ln:-}" ] && [ "$anchor_ln" -gt "$last_arm_ln" ]; then
+      sim_line="$(sed -n "${anchor_ln}p" "$LOG_FILE")"
+      last_arm_ln="$anchor_ln"
+      log "② 会话已建立：${sim_line#*SIL 会话开始：}"
+      arm_and_verify "$sim_line"
+      last_beat_ts="$(date +%s)"
+      continue
+    fi
+    if [ "$old_round_warned" -eq 0 ] && grep -q "SIL 旧轮警示" "$LOG_FILE" 2>/dev/null; then
+      old_round_warned=1
+      warn "桥接先绑到了旧轮（见日志「SIL 旧轮警示」）：巡检会自行收敛到当轮，继续待命"
+    fi
+    now_ts="$(date +%s)"
+    if [ "$((now_ts - last_beat_ts))" -ge 30 ]; then
+      last_beat_ts="$now_ts"
+      log "⏳ SIL 待命：栈已就绪（launch pid=$LAUNCH_PID），随时接收仿真端下发的新场景，不设超时等待"
+      beat_line="$(tail -n 300 "$LOG_FILE" 2>/dev/null | grep -E 'SIL 待命：|SIL 链路：无会话' | tail -n 1 || true)"
+      [ -n "$beat_line" ] && log "   $beat_line"
+    fi
+    sleep 1
+  done
+
+if [ "$last_arm_ln" -eq 0 ]; then
+  warn "ros2 launch 退出前未收到任何「SIL 会话开始：」帧；日志尾部："
+  tail -n 30 "$LOG_FILE"
+fi
 wait "$LAUNCH_PID"
 rc=$?
 trap - INT TERM

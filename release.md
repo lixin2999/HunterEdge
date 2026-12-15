@@ -7533,6 +7533,77 @@ V0.3.5 的 ⑥ 只能看到 `vision_perception` 打的「深度图未就绪」�
 
 三册版本头升 **V2.61**（基线 V0.3.8）。
 
+---
+
+## V0.3.9（Date：2026-12-15）
+
+2026-12-15 13:57 现场（车端 `hunter_sil_up.sh` 日志 + HunterSim v3.10.5 面板截图）。**车端 ⓪ 先空等 13 次超龄旧轮（`carla.sim-20261215024711-be4b482e.edge_sensor` 创建于 11346s 前，> `--max-age 900s`）才在第 14 次命中当轮 `carla.sim-20261215055706-9e5c543c`；会话建立、8 航点 1.2 m/s、`/cmd_vel` 20Hz、三层速度贯通、ESTOP 全 0，但终态 succeeded 却评估「未通过」（追踪误差 2.91 m/s ✗ 上限 1.15、偏移 35m ✗ 要求 2.41m），面板自车 0.00 m/s、控制延迟 1088ms 红、控制频率 25.8Hz、限流丢弃 1059~1986、Overview encode slow 1211ms、日志缓冲 192/2000，仿真端日志 `ego_speed_stuck … actual=0.00 (throttle=0.84 brake=0.00)` 持续 19s + `scene_event_action ego_brake 确定性纵向控制接管` + `edge_control_recovered/watchdog`。** 本版两部分：**车端（本仓）** 放弃超时等待 → 常驻待命 + 新场景自动接入 + 会话 boot 自动巡航 + 可选 rosbag2 录制；**仿真端（跨仓 HunterSim 工作区，基线 V3.10.5，补丁注释记 V3.9.3）** 修 6 类根因（详见第二节与第三节）。
+
+### 一、现场取证
+
+| 项 | 证据 |
+| --- | --- |
+| ⓪ 等轮 | 前 13 次「只见超龄旧轮 `carla.sim-20261215024711-be4b482e.edge_sensor` 创建于 11346s 前，已超过 `--max-age 900s`」，第 14 次出现 `carla.sim-20261215055706-9e5c543c.edge_sensor`（创建于 19s 前，可见 40 轮）并放行——脚本默认按「等不到即超时」设计，与「车端常驻待命、仿真随时下发场景」相反 |
+| ②~⑤ | 会话 `sim_id=sim-20261215055706-9e5c543c scene=002e8a81-d062-4e82-8e6f-4dbabeabe73b map=Town06 watchdog=500ms`；③a 自动巡航已启动，共 8 航点，直行速度上限 1.2 m/s；④ `/cmd_vel` average rate: 19.996；⑤/⑤b 活动 yaml / 仓库模板 / 节点自报三层 1.2 贯通 |
+| ⑥ | ESTOP 三源全 0（`/chassis/state` 断流 0｜急停 0｜底盘故障 0｜`[巡航] 已暂停` 0）；同停取证：点云超时 3｜图像超时 4｜深度未就绪 0｜`/Odometry` 超时 0｜SIL 无会话 0 |
+| ⑦ 明细 | 点云 4.6Hz｜彩色图 1.3Hz｜深度图 0.7Hz（⚠ 距上次到达 1253ms 超看门狗）｜IMU 10.2Hz｜自车真值 9.2Hz；被拒帧 0、限频丢 `{'ego_state': 6}`；订阅者 lidar=1 rgb=1 depth=1 imu=1 chassis=5 odom=5 lio_odom=1；`/cmd_vel` 发布者=1；下行 `carla.sim-….edge_control` 帧=79（7.9Hz）末值 v=1.20 ω=0.50、发送失败 0 投递失败 0 |
+| 仿真面板（截图） | EdgeLink 已装配、控制源 EdgeLink、控制频率 25.8Hz、车端回传 4065 帧、控制延迟 1088ms（红）、限流丢弃 1059~1986、日志缓冲 192/2000、Overview encode slow 1211ms；自车 0.00 m/s、转角 -1.000→0.004；进度 8.2%→97.6%→succeeded/COMPLETED，但评估未通过（追踪误差 2.91 m/s / 上限 1.15、偏移 35m / 要求 2.41m） |
+| 仿真日志 | `ego_speed_stuck: desired=3.0 actual=0.00 (throttle=0.84 brake=0.00)` 持续 19s；`scene_event_action ego_brake 确定性纵向控制接管`；`edge_control_recovered/watchdog`；`expectation_baseline semantics=expectation_only` |
+
+### 二、根因（车端 2 条 + 跨仓 HunterSim 6 类）
+
+1. **车端编排的超时等待语义与常驻待命相反**：⓪ 等当轮最多 300s、② 等会话最多 300s，超时即 die；桥接无自动接入/自动巡航，需人或脚本在仿真端 30s 首帧控制窗口内补调用 `start_mapping_cruise`。
+2. **桥接自身无「跳过超龄旧轮」与待命可观测**：V0.3.7 起 ⓪ 只拦脚本，桥接的启动/巡检仍可能绑定超龄旧轮或退回正则回放历史；无待命心跳与 health 待命字段。
+3. **跨仓 HunterSim：自车 TM autopilot 未解除**——`_configure_ego_motion` 在 `control_driver` 非空时未解除 `_spawn_ego` 开启的 TM autopilot，`_reapply_post_spawn_controls_once` 也未排除 `control_driver` ⇒ TM 覆盖车端 `apply_control`（面板自车 0.00 m/s、`ego_speed_stuck … throttle=0.84 brake=0.00`）。
+4. **跨仓 HunterSim：场景事件仍接管纵向**——`_apply_scene_event_actions`（brake 类，`scene_event_action ego_brake`）与 `_apply_ego_speed_change`（speed_change 类）在 SIL 下覆盖车端控制/期望速度。
+5. **跨仓 HunterSim：EdgeLink 持锁走 Kafka I/O**——`step()`/`_publish_ego_state()`/`_send_session()`/`stop()` 在 `_lock` 内调 `producer.send`（`max_block_ms=1000`），饿死 `_handle_control` ⇒ 面板控制延迟 1088ms 超 500ms 看门狗、`edge_control_recovered/watchdog` 误刹自车。
+6. **跨仓 HunterSim：转向反解分母过小**——`_edge_twist_to_control` 分母只看 `|linear_x|`，起步/静止时满舵 ±1.0 饱和。
+7. **跨仓 HunterSim：卡滞告警口径错**——`_warn_ego_speed_stuck` 期望速度取场景 `initial_speed_ms`（3.0）而车端巡航 1.2 ⇒ 恒报 stuck；看门狗 stale 期仍告警。
+8. **跨仓 HunterSim：评估期望速度未对齐**——`executor._evaluate` 在 SIL 下沿用 `initial_speed_ms`=3.0，车端巡航 1.2 ⇒ 即使跑满偏差 1.8 > 上限 1.15 必不通过。
+9. **感知限流属仿真端配置**：depth 0.7Hz、限流丢弃 1059~1986、encode slow 1211ms、日志缓冲 192/2000 ⇒ `.env` 降载/录制/切片上传挤占，非车端代码问题（处置见第五节）。
+
+### 三、改动清单
+
+**A. 车端（本仓 HunterEdge V0.3.9）**
+
+| 文件 | 改动 |
+| --- | --- |
+| `sil_bridge_agent/sil_bridge_agent/codec.py` | 新增 `topic_age_s(topic, now)`：解析 sim_id 14 位时间戳，本地/UTC 双时区各算年龄取更年轻者并 clamp ≥0，解析失败返回 -1.0；供桥接判超龄旧轮 |
+| `sil_bridge_agent/sil_bridge_agent/sil_bridge_agent.py` | ① 常驻待命：`init_kafka`/`_discover_sensor_topic` 用 `round_max_age_s`（900）跳过超龄旧轮、**不退回正则回放历史**，无当轮时打 `SIL 待命：可见 N 轮但最新轮已超龄…不订阅任何历史轮次`，新场景出现自动实名接入并清跳过去重标记；② 自动巡航：`init_ros` 按 `auto_start_cruise` 建 `std_srvs/srv/Trigger` 客户端，boot 帧 `_schedule_auto_start(sim_id)` 排队（同 sim_id 去重），`sil-arm` 线程 `cruise_arm_loop` 每 0.2s `_tick_auto_start`：延迟 2s、失败每 1s 重试最多 30 次、换轮重排、stop 帧 `_cancel_auto_start`、成功打 `SIL 自动巡航：调用 … 成功（sim_id=…，第 N 次尝试）`、耗尽只 WARN 并提示手动 service call（链路仍在线）；③ `_log_standby` 每 `standby_log_interval_s`（30s）待命心跳；④ `report_health` 的 sil_link 追加 `standby`/`visible_rounds`/`auto_start_cruise`/`arm_target_sim`/`cruise_started_sim` |
+| `sil_bridge_agent/config/sil_bridge_params.yaml` | 新增 `round_max_age_s: 900.0`、`auto_start_cruise: true`、`auto_start_service`、`auto_start_delay_s: 2.0`、`auto_start_retries: 30`、`auto_start_retry_interval_s: 1.0`、`auto_start_service_timeout_s: 5.0`、`standby_log_interval_s: 30.0` |
+| `hunter_bringup/scripts/hunter_sil_up.sh` | 默认**不做超时等待**（常驻待命）：⓪ 默认不等当轮、② 不再等会话超时退出；`--wait-round` 显式保留等当轮（`--no-wait-round` 兼容、`--allow-stale-round` 应急）；③~⑦ 抽成 `arm_and_verify()`，主循环监听新 `SIL 会话开始：sim_id=` 自动执行；先等桥接 `SIL 自动巡航…成功` 锚点避免双发，未成功再脚本兜底；30s 回显桥接待命行；`wait` 后终判；版本注记 V0.3.9 |
+| `hunter_bringup/launch/hunter_sil.launch.py` | 新增可选 `record_bag:=true`（rosbag2 录制 `/cmd_vel /chassis/state /Odometry /perception/fused_objects /planning/behavior_state`，输出 `HUNTER_SIL_BAG_DIR` 默认 `/tmp/hunter_sil_bags`）；banner 补常驻待命说明 |
+| `sil_bridge_agent/test/test_codec.py` | +2 条 `topic_age_s` 用例（无/非法戳返回 -1.0；双时区取年轻者、clamp 0、7 天前超龄） |
+| `sil_bridge_agent/test/test_sil_bridge_node.py` | +6 条用例（超龄旧轮零订阅不回退正则、巡检跳过旧轮绑定新轮、boot 自动巡航排队与 tick 成功、失败重试后 stop 取消、重试耗尽清 target 告警、待命心跳节流 + health 字段） |
+
+**B. 跨仓 HunterSim（工作区已改，未提交；基线 V3.10.5，代码注记 V3.9.3）**
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/hunter_sim/scene_runner/builtin_scenario.py` | `_configure_ego_motion` 在 `control_driver` 非空时 `set_autopilot(False)` 并打 `ego_drive_mode=external_edge_control`；`_reapply_post_spawn_controls_once` 排除 `control_driver`；`_apply_scene_event_actions`（brake）与 `_apply_ego_speed_change`（speed_change）在 SIL 下打 `scene_event_action deferred_to_edge_control` 并跳过；`_edge_twist_to_control` 分母改 `max(|linear_x|, |current|, _EDGE_STEER_MIN_SPEED_MS)`（target=0 保留 0.5 下限）；`_warn_ego_speed_stuck` 在 SIL 下期望速度取 `/cmd_vel`（`_edge_last_linear_x`）、`control_source=edge_link`，看门狗 stale 期复位 `_slow_since_s` 不告警 |
+| `src/hunter_sim/cloud/edge_link.py` | `step()`/`_publish_ego_state()`/`_send_session()`/`stop()` 锁内只构造信封、Kafka `send` 移到锁外（`_send(envelope, producer=…)` 支持 stop 捕获的 producer）；`_handle_control` 抢锁前记 `recv_ts`；`_build_consumer` 追加 `fetch_max_wait_ms=50`、`fetch_min_bytes=1`、`max_poll_records=100`；`_consume_loop` poll 200→100ms |
+| `src/hunter_sim/platform_adapter/executor.py` | `_evaluate` 支持 `success_criteria.desired_speed_ms` / `target_speed_ms` 显式覆盖期望速度（须 >0）；未下发且 `edge_link` 存在时打 WARN `edge_eval_desired_speed`；`edge_control_frames` 取 `edge_link.stats["control_received"]`（0 帧 WARN `edge_control_unavailable`） |
+| `tests/test_v393_sil_fixes.py`（新增） | 15 条回归：SIL 控制权唯一（4）、卡滞告警口径（2）、转向分母（2）、EdgeLink 锁外发送/stop 捕获 producer/消费者低延迟参数（3）、评估期望速度覆盖与告警（4） |
+
+### 四、验证
+
+- HunterEdge：`pytest -q src/hunter_agents/sil_bridge_agent/test src/hunter_bringup/test` → **179 passed**（原 171 + 8 条新用例）；`python -m py_compile` 通过；`hunter_sil_up.sh` 保持 LF。
+- HunterSim（跨仓）：`PYTHONPATH=src pytest -q tests/test_v393_sil_fixes.py tests/test_v390_edge_link_viz.py tests/test_v390_edge_control.py tests/test_builtin_scenario.py tests/test_platform_adapter_executor.py tests/test_eval_engine.py` → **349 passed**（新增 15 条全过）。
+- 本机 Windows 无 bash/ROS2：车端上车前仍需 `bash -n src/hunter_bringup/scripts/hunter_sil_up.sh` 与 `python3 -m py_compile src/hunter_bringup/scripts/hunter_sil_round_wait.py`。
+
+### 五、跨仓与现场处置 / 未闭环
+
+1. **仿真端感知限流**：`.env` 设 `EDGE_LINK_DEPTH_FPS=1`（0.1≈关闭，先 1 再按面板实测调）、`EDGE_LINK_MAX_RECORD_BYTES=8388608`（broker `message.max.bytes` 本场 10485760 已够，换环境需两侧同步），联调轮关录制/切片上传；改 `.env` 后**必须重启 `huntersim up`**；验收＝面板实测 Hz≈标称、限流丢弃不持续累积、车端 ⑦ 无 ⚠ 且深度 ≥1Hz。
+2. **评估口径对齐**：场景/平台 `success_criteria.desired_speed_ms`（或 `target_speed_ms`）须与车端 `cruise_max_speed`（1.2）一致；否则评估沿用 `initial_speed_ms`=3.0 必不通过并打 WARN `edge_eval_desired_speed`。
+3. **车辆保真度**：CARLA 自车蓝图轴距 2.9m、最大前轮角 0.7rad（R_min≈3.44m）与车端 Hunter-SE（轴距 0.46m / R_min≈1.9m）不匹配，v=1.2 ω=0.5（R=2.4m）仍会转向饱和 ±1.0；建议换短轴距蓝图，或按 CARLA 自车几何调 `sil_waypoints` 的 `cruise_min_turn_radius` / `cruise_max_yaw_rate`（或降巡航速度）。
+4. **下行 `/cmd_vel→edge_control` 实测 7.9Hz（ROS 侧 20Hz）**：仿真端控制消费者已降延迟（`fetch_max_wait_ms=50`）；若仍低先对账面板「控制频率/控制延迟」与车端 `SIL 数据｜ 下行` 的到达间隔，确认是否被仿真端消费节拍/限流压住。
+5. **车端常驻待命属正常态**：无会话时每 30s 打 `SIL 待命：车端已就绪…`，health 的 sil_link `standby=true`；自动巡航重试耗尽只 WARN 并退回人工（链路仍在线，手动 `ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger`）。
+6. **HunterSim 版本注记**：补丁代码注释写 V3.9.3 而 `pyproject.toml` 为 3.10.5（工作区未提交），提交前请统一版本注记。
+
+### 六、文档同步
+
+三册版本头升 **V2.62**（基线 V0.3.9）。
+
 
 
 

@@ -1816,6 +1816,169 @@ def test_shutdown_without_session_is_safe() -> None:
     assert agent.ros_node.destroyed is True
 
 
+# ---------------------------------------------------------------------------
+# 常驻待命 / 自动巡航（V0.3.9）
+# ---------------------------------------------------------------------------
+class FakeTriggerFuture:
+    def __init__(self, resp):
+        self._resp = resp
+
+    def done(self):
+        return True
+
+    def result(self):
+        return self._resp
+
+
+class FakeTriggerClient:
+    """假 std_srvs/Trigger 客户端：按序吐出预置应答，记录调用次数。"""
+
+    def __init__(self, *responses, ready=True):
+        self.responses = list(responses)
+        self.calls = 0
+        self.ready = ready
+
+    def service_is_ready(self):
+        return self.ready
+
+    def call_async(self, request):
+        self.calls += 1
+        if not self.responses:
+            return None                      # 未就绪 / 无应答
+        return FakeTriggerFuture(self.responses.pop(0))
+
+
+def _attach_trigger_client(agent, *responses, ready=True):
+    client = FakeTriggerClient(*responses, ready=ready)
+    agent._cruise_srv_type = types.SimpleNamespace(Request=lambda: object())
+    agent._cruise_client = client
+    return client
+
+
+def test_init_kafka_standby_skips_stale_round_without_regex(monkeypatch, caplog):
+    """可见轮次全部超龄：不绑定也不退回正则（回放历史），保持零订阅待命。"""
+    monkeypatch.setattr(mod, "run_meta_probe", _preset_probe(OLD_ROUND))
+    agent = _agent(round_max_age_s=900.0)
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        assert agent.init_kafka() is True
+    try:
+        assert agent.sensor_consumer.subscribed == []
+        assert agent._sensor_topic == ""
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "SIL 待命：可见 1 轮但最新轮已超龄" in text
+        assert "不订阅任何历史轮次" in text
+    finally:
+        agent.running = False
+
+
+def test_discovery_skips_stale_then_binds_fresh_round() -> None:
+    """运行期巡检：超龄旧轮跳过不动订阅；新场景出现自动实名接入。"""
+    agent = _agent(round_max_age_s=900.0)
+    assert agent.init_kafka() is True
+    agent.running = False
+    consumer = agent.sensor_consumer
+    initial = list(consumer.subscribed)
+    _set_view(agent, OLD_ROUND)
+    assert agent._discover_sensor_topic() == ""
+    assert consumer.subscribed == initial and agent._sensor_topic == ""
+    fresh = "carla.sim-%s-cccccccc.edge_sensor" % time.strftime("%Y%m%d%H%M%S")
+    _set_view(agent, OLD_ROUND, fresh)
+    assert agent._discover_sensor_topic() == fresh
+    assert consumer.subscribed == [fresh]
+    assert agent._sensor_topic == fresh
+
+
+def test_boot_schedules_auto_cruise_and_tick_succeeds(caplog) -> None:
+    """会话 boot → 自动排队 → 到期调用 start_mapping_cruise 成功置完成。"""
+    agent = _agent(auto_start_cruise=True, auto_start_delay_s=0.0,
+                   auto_start_retries=3, auto_start_retry_interval_s=0.5)
+    client = _attach_trigger_client(
+        agent, types.SimpleNamespace(success=True, message="cruise started"))
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        _boot(agent)
+        assert agent._arm_target_sim == SIM
+        assert agent._tick_auto_start(time.time() + 1.0) is True
+    assert client.calls == 1
+    assert agent._arm_done_sim == SIM and agent._arm_target_sim == ""
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 自动巡航已排队：会话 sim_id=%s 建立" % SIM in text
+    assert "SIL 自动巡航：调用 /auto_mission/start_mapping_cruise 成功" in text
+    assert "sim_id=%s，第 1 次尝试" % SIM in text
+
+
+def test_auto_cruise_retries_until_success_then_stop_cancels(caplog) -> None:
+    agent = _agent(auto_start_cruise=True, auto_start_delay_s=0.0,
+                   auto_start_retries=3, auto_start_retry_interval_s=0.5)
+    client = _attach_trigger_client(
+        agent,
+        types.SimpleNamespace(success=False, message="no odom yet"),
+        types.SimpleNamespace(success=True, message="ok"))
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        _boot(agent)
+        t0 = time.time()
+        assert agent._tick_auto_start(t0 + 1.0) is False
+        assert client.calls == 1 and agent._arm_attempts == 1
+        # 未到重试间隔：同一时刻再推不重复调用
+        assert agent._tick_auto_start(t0 + 1.0) is False and client.calls == 1
+        assert agent._tick_auto_start(t0 + 10.0) is True and client.calls == 2
+    assert agent._arm_done_sim == SIM
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SIL 自动巡航调用未成功（第 1/3 次，sim_id=%s）" % SIM in text
+    assert "服务返回失败：no odom yet" in text
+    # 会话 stop：已完成的标记清掉，同一实例重连后重新 arm
+    agent.on_message(_env("session", b"", {"phase": "stop", "sim_id": SIM}), TOPIC)
+    assert agent._arm_done_sim == "" and agent._arm_target_sim == ""
+
+
+def test_auto_cruise_exhausted_retries_clears_target(caplog) -> None:
+    agent = _agent(auto_start_cruise=True, auto_start_delay_s=0.0,
+                   auto_start_retries=2, auto_start_retry_interval_s=0.2)
+    _attach_trigger_client(agent, None, None, ready=False)
+    with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+        _boot(agent)
+        t0 = time.time()
+        assert agent._tick_auto_start(t0 + 1.0) is False
+        assert agent._arm_attempts == 1 and agent._arm_target_sim == SIM
+        assert agent._tick_auto_start(t0 + 10.0) is False
+    assert agent._arm_target_sim == "" and agent._arm_done_sim == ""
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "服务未就绪/应答超时" in text
+    assert "连续 2 次未能调用 /auto_mission/start_mapping_cruise" in text
+    assert "车端链路仍在线" in text
+
+
+def test_standby_heartbeat_and_health_fields(caplog) -> None:
+    agent = _agent(enable_health_report=True, auto_start_cruise=True,
+                   standby_log_interval_s=1.0, round_max_age_s=900.0,
+                   auto_start_delay_s=0.0)
+    agent.health_producer = FakeProducer()
+    agent._visible_sensor_topics = [OLD_ROUND]
+    now = time.time()
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._log_standby(now)
+        # 心跳节流：同窗口内不重复
+        agent._log_standby(now + 0.1)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert text.count("SIL 待命：车端已就绪") == 1
+    assert "不设超时等待" in text and "未订阅（等待新场景）" in text
+
+    agent.report_health(now=now)
+    payload = json.loads(agent.health_producer.produced[-1]["value"].decode("utf-8"))
+    link = payload["system"]["sil_link"]
+    assert link["standby"] is True
+    assert link["visible_rounds"] == 1
+    assert link["auto_start_cruise"] is True
+    assert link["arm_target_sim"] == "" and link["cruise_started_sim"] == ""
+
+    _boot(agent)
+    agent.report_health(now=time.time())
+    payload = json.loads(agent.health_producer.produced[-1]["value"].decode("utf-8"))
+    link = payload["system"]["sil_link"]
+    assert link["standby"] is False and link["active"] is True
+    assert link["arm_target_sim"] == SIM
+
+
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
