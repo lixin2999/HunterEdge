@@ -621,7 +621,15 @@ class SilBridgeAgent:
                 logger.info("SIL 首帧到达：topic=%s partition=%s offset=%s",
                             msg.topic(), msg.partition(), msg.offset())
             try:
-                self.on_message(msg.value(), msg.topic())
+                # V0.3.7：把 Kafka 消息自身时间戳带进 on_message 供限频判定——用处理时刻
+                #   会把同一 fetch 批的连续消息判成「早到」全丢（限频丢 50~60%）。
+                try:
+                    _ts_type, ts_ms = msg.timestamp()
+                except Exception:  # noqa: BLE001  伪造/旧版消息对象无 timestamp()
+                    ts_ms = None
+                frame_ts = (float(ts_ms) / 1000.0) \
+                    if isinstance(ts_ms, (int, float)) and ts_ms > 0 else None
+                self.on_message(msg.value(), msg.topic(), frame_ts=frame_ts)
             except Exception as exc:  # noqa: BLE001  单帧异常不得中断消费
                 logger.warning("SIL 帧处理异常（topic=%s）：%s", msg.topic(), exc)
 
@@ -870,15 +878,19 @@ class SilBridgeAgent:
         """
         stats = self.session.stats(now)
         ago = (now - self._discovery_last_ts) if self._discovery_last_ts else 0.0
+        # V0.3.7：无帧时 sensor_age_ms 是 None，原 `%sms` 会打成「传感器 age=Nones」；
+        #   hunter_sil_up.sh ⑥ 的 `age=[0-9.]+ms` 取不到 → 档 1 判据静默失效（现场误报档 7）。
+        #   无帧显式打 "-"，有值保持 `<ms>ms`。
+        age_ms = stats["sensor_age_ms"]
         logger.info(
             "SIL 发现心跳：巡检 #%d（上次 %.1fs 前%s），可见 %d 轮，订阅=%s，"
-            "分区=%d，会话=%s，传感器 age=%sms",
+            "分区=%d，会话=%s，传感器 age=%s",
             self._discovery_round, ago,
             "" if not self._discovery_last_error
             else "，异常=%s" % self._discovery_last_error,
             len(self._visible_sensor_topics), self._sensor_topic or "正则",
             self._assigned_partitions, stats["sim_id"] or "-",
-            stats["sensor_age_ms"])
+            "-" if age_ms is None else "%sms" % age_ms)
 
     def _log_link_stats(self, now: float) -> None:
         """10s 链路统计。**无会话时也必须打一行**（V0.2.8）。
@@ -919,12 +931,40 @@ class SilBridgeAgent:
             except Exception:  # noqa: BLE001  伪造/旧版本 rclpy 无此方法
                 count = -1
             parts.append("%s=%s" % (key, count if count >= 0 else "?"))
+        # V0.3.7：Subscription.get_publisher_count() 在车端 rclpy(Humble) 已不可用——现场
+        #   明细恒输出「/cmd_vel 发布者=?」（异常被吞）。改用图 API Node.count_publishers()，
+        #   旧调用只作降级回退。
         try:
-            cmd_pubs = int(self._cmd_vel_sub.get_publisher_count())
+            cmd_pubs = int(self.ros_node.count_publishers(self.config["cmd_vel_topic"]))
         except Exception:  # noqa: BLE001
-            cmd_pubs = -1
+            try:
+                cmd_pubs = int(self._cmd_vel_sub.get_publisher_count())
+            except Exception:  # noqa: BLE001
+                cmd_pubs = -1
         return "%s ｜ /cmd_vel 发布者=%s" % (
             " ".join(parts) or "-", cmd_pubs if cmd_pubs >= 0 else "?")
+
+    #: 明细「距上次到达」判超阈的兜底下限（毫秒，V0.3.7）
+    STREAM_AGE_FLOOR_MS = 1000.0
+    #: 每流允许的最大到达间隔 = 标称周期的倍数（配合 stream *_fps 配置）
+    STREAM_AGE_PERIOD_FACTOR = 3.0
+
+    def _stream_age_limit_ms(self, stream: str, watchdog_ms: float) -> float:
+        """每流「距上次到达」多久算超阈（V0.3.7）。
+
+        原用会话 ``watchdog_ms``（500ms，为 /chassis/state、/Odometry 这类 20Hz 状态流的
+        停车安全语义设计）去判**所有**流：图像/深度流在仿真端被降载到 0.1~2Hz，天然
+        > 500ms ⇒ 每个 10s 窗口必挂「⚠ 距上次到达超看门狗」，纯噪声把真断流淹没。
+        改为每流 3×标称周期、1s 兜底下限：正常抖动不报，真停摆才报。
+        """
+        try:
+            fps = float(self.config.get("%s_fps" % stream, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            fps = 0.0
+        if fps <= 0.0:
+            return float(watchdog_ms)
+        return max(self.STREAM_AGE_FLOOR_MS,
+                   self.STREAM_AGE_PERIOD_FACTOR * 1000.0 / fps)
 
     def _log_sil_detail(self, now: float) -> None:
         """SIL 数据处理明细（V0.3.6）：每条上行流「收→解码→发」一层不漏。
@@ -972,7 +1012,8 @@ class SilBridgeAgent:
             if row["recv"] > 0 and row["pub"] == 0:
                 marks.append("到达但零发布←车端解码/尺寸失败")
             age_ms = row["age_ms"]
-            if age_ms is not None and age_ms > stats["watchdog_ms"]:
+            if age_ms is not None and age_ms > self._stream_age_limit_ms(
+                    row["stream"], stats["watchdog_ms"]):
                 marks.append("距上次到达超看门狗")
             logger.info(
                 "%s %s 收=%d(%.1fHz) 发=%d(%.1fHz) 丢=%d 间隔≤%.0fms 距上次=%s 累计 %d/%d/%d%s",
@@ -1164,8 +1205,13 @@ class SilBridgeAgent:
                         % (target, target))
             logger.warning("航点文件装载失败（不影响链路，但巡航仍用旧航点）：%s%s", exc, hint)
 
-    def on_message(self, raw: Any, topic: str) -> None:
-        """处理一条上行信封（会话帧先于准入判定，迟到帧也必须按序执行）。"""
+    def on_message(self, raw: Any, topic: str,
+                   frame_ts: Optional[float] = None) -> None:
+        """处理一条上行信封（会话帧先于准入判定，迟到帧也必须按序执行）。
+
+        ``frame_ts``：该帧自身时间戳（秒，取自 Kafka 消息 timestamp）。限频判定用它而
+        不是处理时刻（原因见下方 V0.3.7 注释）；缺省（None）回退处理时刻。
+        """
         envelope = decode_envelope(raw)
         if envelope is None:
             self.session.reject()
@@ -1210,13 +1256,20 @@ class SilBridgeAgent:
             self._note_drop(stream, "payload 为空/base64 非法")
             return
         now = time.time()
-        if not self.limiter.allow(stream, now):
-            return
         # 刷新链路时间戳（看门狗基准）。发布是**帧驱动**的：上行断流时本方法
         # 根本不被调用，ROS 帧自然停发 → 车端 safety_guard 的 scan_timeout/
         # cmd_timeout 超时停车语义生效，无需（也不得）伪造零速点云填充。
         # 断流的检测/告警/事件上报由 watchdog_loop 低频负责。
+        # V0.3.7：提到限频**之前**——被限频丢掉的帧同样证明链路还在来数据；放在限频后
+        #   会让突发流（多数帧被丢）的 sensor age 失真，甚至误判注入断流。
         self.session.note_sensor(stream, now)
+        # V0.3.7：限频用**帧自身时间戳**而不是处理时刻。consumer.poll(0.2) 逐条吐出同一
+        #   fetch 批的积压消息，连续处理的时间差是微秒级；用处理时刻会把 14.9Hz 的
+        #   ego_state 砍到 6.1Hz（现场 10s 窗口：收 61 + 限频丢 88 ⇒ 59% 误丢，配置 20fps）。
+        #   帧时间戳缺失（伪造消息/旧版无时间戳）才回退处理时刻。
+        lim_ts = float(frame_ts) if frame_ts and frame_ts > 0.0 else now
+        if not self.limiter.allow(stream, lim_ts):
+            return
         # V0.3.6：准入通过 → 记一帧「到达」，与随后的「发布」凑成一条完整流水，
         #   二者之差就是「解码失败/尺寸不符」被丢的量。
         self.telemetry.note_recv(stream, now)

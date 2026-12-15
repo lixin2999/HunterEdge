@@ -7388,6 +7388,108 @@ V0.3.5 的 ⑥ 只能看到 `vision_perception` 打的「深度图未就绪」�
 
 三册版本头升 **V2.59**（基线 V0.3.6）。
 
+## V0.3.7（Date：2026-12-15）
+
+2026-12-15 10:10–10:14 一轮。**⓪ 放行了 7 天前的超龄旧轮（桥接绑旧轮空转约 250s）、⑥ 把旧轮噪声 + 心跳 `传感器 age=Nones` 误打「档 7 兜底」、⑦ 明明明细里 2 行带 ⚠ 仍打 ✓、`/cmd_vel 发布者=?`。** 本版修 4 项：桥接 3 项（限频改按帧自身时间戳 + `note_sensor` 提前、`/cmd_vel 发布者` 改 `count_publishers`、心跳无帧 age 打 `-` + 超看门狗按每流周期）+ 编排/探针 1 项（⓪ 超龄旧轮默认阻断、⑥ 只统计最近一轮、⑦ 把 ⚠ 与 depth<1Hz 计入判据）。**无 C++ 改动**；桥接/脚本/探针均为改完重启栈即生效。
+
+### 一、本轮取证（脚本 V0.3.6 输出 + HunterSim V3.15.4 面板）
+
+| 环节 | 结果 |
+| --- | --- |
+| ⓪ 探针 | 只见到**超龄旧轮**（创建于约 7 天前）→ 只告警、仍放行 → 桥接绑旧轮空转 ≈250s（25 条 `SIL 链路：无会话`，每 10s 一条） |
+| ② 会话 | 随后收敛到当轮 `sim-20261215021054-c6c54729` |
+| ③ / ③a | 8 个航点、直行速度上限 1.2 m/s |
+| ④ | `/cmd_vel` ≈ 20.003 Hz |
+| ⑤ / ⑤b | 三层贯通 |
+| ⑥ | `ESTOP 计数：断流 0｜急停 0｜底盘故障 0｜[巡航] 已暂停 0`；但 `SIL 无会话 25｜传感器 age（无）s` ⇒ **误打档 7 兜底**（实际是旧轮空转噪声 + 心跳打 `传感器 age=Nones` 取不到 age，档 1 判据静默失效） |
+| ⑦ | 5 条流明细里彩色图 562ms、深度图 6137ms 带 `⚠ 距上次到达超看门狗`，**⑦ 仍打 ✓**；`/cmd_vel 发布者=?` |
+
+面板流表（标称 / 实际）：
+
+| 流 | 标称 Hz | 面板实际 Hz | 限流丢弃累计（三次采样） |
+| --- | --- | --- | --- |
+| rgb | 2.0 | 1.0 | 172 → 1675 |
+| depth | 0.1 | 0.0 | 167 → 1332 → 1878 |
+| lidar | 10.0 | 5.6 | 276 → 2190 |
+| imu | 50.0 | 5.2 | 184 → 860 |
+| ego_state | 28.0 | 12.8 | **0** |
+
+车端明细同时段限频丢：ego_state **59%**、lidar **54%**、imu **51%**；场景 `ego_speed_stuck: desired=0.0 m/s actual=0.00` 属场景 brake 噪声。
+
+### 二、根因（4 项）
+
+1. **限频按「处理时刻」而不是帧时间戳**：`consumer.poll(0.2)` 逐批出队，同一 fetch 批的连续帧处理时刻挤在微秒级 ⇒ 没超速的帧被判「早到」丢掉（现场 ego_state 配置 20 fps，10s 窗口收 61 + 限频丢 88 ≈ 丢 59%）。且 `note_sensor` 写在限频之后：被限频丢的帧不给链路续命，突发流的 `传感器 age` 失真、甚至误判断流。
+2. **`/cmd_vel 发布者=?`**：`Subscription.get_publisher_count()` 在车端 rclpy(Humble) 已不可用，异常被吞后恒输出 `?`，该字段等于白打。
+3. **⑥ 档 1 判据静默失效 + 明细超看门狗对所有流用 500ms**：心跳 `sensor_age_ms is None` 用 `%sms` 打出 `传感器 age=Nones`，⑥ 的 `age=[0-9.]+ms` 取不到 ⇒ 档 1 降级成档 7 兜底（本轮误报「本轮白跑」）；同时 `_log_sil_detail` 用会话 `watchdog_ms=500ms` 判所有流，depth 0.1Hz / rgb 2Hz 天然超 500ms ⇒ 每个 10s 窗口必挂 ⚠，噪声把真断流淹没。
+4. **⓪ 对超龄旧轮只告警放行，⑥ 统计整份日志**：上一轮遗留的超龄旧轮被放行，桥接先绑它空转 ≈250s；⑥ 的 `grep` 又扫整份日志，把这 25 条旧轮「SIL 无会话」算进当轮，空转靠 ⑥ 事后才判「白跑」。
+
+### 三、改动：桥接（Python）
+
+| 位置 | 改动 |
+| --- | --- |
+| `session.py` `StreamRateLimiter.allow` | docstring 明确 `now` 生产路径传帧自身时间戳；新增**时间戳回退防御**——帧时间戳小于上一帧（乱序/时钟回拨）时重置基线并放行，避免整条流被永久丢弃 |
+| `sil_bridge_agent.py` `kafka_loop` | 从 `msg.timestamp()` 取帧时间戳（毫秒→秒）作为 `frame_ts` 传入 `on_message`；取不到/非法时 `None` |
+| `sil_bridge_agent.py` `on_message(raw, topic, frame_ts=None)` | ① `session.note_sensor(stream, now)` **提前到限频判定之前**（被限频丢的帧同样证明链路在来数据）；② 限频判定用 `lim_ts = frame_ts if frame_ts>0 else now`，帧时间戳缺失才回退处理时刻 |
+| `sil_bridge_agent.py` `_publisher_audience` | `/cmd_vel 发布者` 改走 `self.ros_node.count_publishers(cmd_vel_topic)`，失败再回退旧 `get_publisher_count()`，仍失败才 `?` |
+| `sil_bridge_agent.py` `_log_discovery_heartbeat` | `sensor_age_ms is None` 时打 `传感器 age=-`（有值仍打 `<ms>ms`），不再出现 `Nones` |
+| `sil_bridge_agent.py` `_stream_age_limit_ms` + `_log_sil_detail` | 新增 `STREAM_AGE_FLOOR_MS=1000.0` / `STREAM_AGE_PERIOD_FACTOR=3.0`，每流阈值 = `max(1000ms, 3×1000/fps)`（`*_fps<=0` 回退会话看门狗）；「距上次到达超看门狗」按每流阈值判定，低频流不再被 500ms 误标 |
+
+### 四、改动：编排脚本 + 探针
+
+| 位置 | 改动 |
+| --- | --- |
+| `hunter_sil_round_wait.py` | 新增 `--allow-stale`；`--max-age` 超出时**默认不当作就绪、继续轮询等当轮**（只提示一次），等到 `--timeout` 仍只有超龄旧轮时 `rc=3` 并打印「只见到超龄旧轮，未见当轮新主题」+ 排查项 + 应急 `--allow-stale-round` 提示 |
+| `hunter_sil_up.sh` ⓪ | 新增 `--allow-stale-round`（`round_allow_stale`）应急放行；探针调用改数组 `probe_args` 按需追加 `--allow-stale`；不再把超龄旧轮当正常就绪 |
+| `hunter_sil_up.sh` ⑥ `gate6_link_check` | 新增锚点切分：取日志中最后一个 `SIL 会话开始：` / `SIL 订阅收敛：` 行号，`tail -n +N` 切临时文件，函数内所有计数/取证/`模式切换` 摘录只扫该文件；日志多打一行「统计范围：仅最近一轮（自日志第 N 行…）」；档 1 处置文案更新为「⓪ 默认阻断（`--max-age`；应急 `--allow-stale-round`）」 |
+| `hunter_sil_up.sh` ⑦ `gate7_data_check` | 把明细块内的 `⚠` 行数纳入判据：`n_warn>0` 打 △ 并说明「超看门狗」已改按每流周期；从「深度图」行解析 `收=N(xHz)`，`<1.0Hz` 打 △ 指向 `EDGE_LINK_DEPTH_FPS`（0.1≈关闭，先提到 1）与录制/切片上传，并提醒改 `.env` 后**必须重启 `huntersim up`**；`✓` 只在「无零发布/无未收/无订阅者0/下行有帧/无 ⚠/深度 ≥1Hz」时输出，并回显深度实测 Hz |
+
+### 五、仿真端恢复配置（本轮 `.env` + broker 建议）
+
+> 依据：面板「限流丢弃」从 100+ 一路涨到 1675~2190（与 `slice uploaded`/`PUT /api/v1/slice/…` 同段），`ego_state` 丢 0 但实际 Hz 只有标称的 0.4~0.5 倍；depth 标称 0.1 Hz 本身就≈关闭（单帧 32FC1 1280×720 ≈ **4.9 MB**）。
+
+| 项 | 建议值 | 说明 |
+| --- | --- | --- |
+| `EDGE_LINK_DEPTH_FPS` | `0.1` → **`1`**（先 1，再看面板实测 Hz 逐级调 0.5~2） | 0.1≈关闭；depth 单帧 ≈4.9 MB、base64 后 ≈6.6 MB，要跑 1Hz 需 ≥6.6 MB/s 的稳定链路；实测吞吐不够就退回 0.5 或明确接受「本领域不提供深度」 |
+| `EDGE_LINK_MAX_RECORD_BYTES` | **`8388608`**（8 MiB） | 原 1 MiB 直接拒收 depth 记录，必须在 `.env` 与 broker **两侧同步** |
+| broker `message.max.bytes` | **`8388608`**（本场实测 `10485760` 已够，无需改） | 多副本 broker 还需 `replica.fetch.max.bytes >= 8388608`；主题级 `max.message.bytes` 若单独设过也要一并抬 |
+| 各流 FPS 指标 | 核对面板「标称 Hz」与设计值一致（rgb 2 / lidar 10 / imu 50 / ego_state 20~28） | 现场实际只有一半左右，先排除录制/切片上传挤占与限流丢弃；再确认不是 CPU 带不动 CARLA |
+| 录制/切片上传 | 联调轮**关闭录制**或错峰（`slice uploaded` 与限流丢弃同段增长） | 2897 MB 级录制 + 连续 `PUT /api/v1/slice/…` 会吃掉上行带宽 |
+| 生效方式 | `huntersim down && huntersim up`（必须整进程重启） | `EdgeLinkSettings` 只在进程启动时读一次 `.env`，改文件不重启无效 |
+
+**验收**：① 面板各流「实际 Hz」≈ 标称 Hz（至少 depth ≥1Hz、lidar ≥8Hz、rgb ≥1.5Hz、ego_state ≥15Hz）；② 「限流丢弃」不再随时间持续累积（`ego_state` 保持 0）；③ 车端 `SIL 数据｜` 深度图 `收=…(≥1.0Hz)` 且无 ⚠；⑦ 不再打 △，绿 ✓ 回显 `深度实测 ≥1Hz`；④ `SIL 数据｜ … /cmd_vel 发布者=≥1`（不再是 `?`）；⑤ ⑥ 无 `Nones`、无误报档 7/档 1（`SIL 无会话` 不再混入旧轮）。
+
+### 六、改动清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `sil_bridge_agent/session.py` | `StreamRateLimiter.allow` 时间戳回退重置基线 + docstring |
+| `sil_bridge_agent/sil_bridge_agent.py` | `kafka_loop` 取 `msg.timestamp()`；`on_message(..., frame_ts)` note_sensor 提前 + 限频用帧时间戳；`_publisher_audience` 改 `count_publishers`（旧接口降级）；心跳 `传感器 age=-`；`STREAM_AGE_FLOOR_MS`/`STREAM_AGE_PERIOD_FACTOR`/`_stream_age_limit_ms` + `_log_sil_detail` 按流阈值 |
+| `sil_bridge_agent/test/test_session.py` | 新增 `test_rate_limiter_resets_baseline_on_backwards_timestamp`（共 34 条） |
+| `sil_bridge_agent/test/test_sil_bridge_node.py` | `FakeNode.count_publishers` + 新增 7 条（帧时间戳限频 / 被限频帧仍刷新 sensor 时间戳 / `count_publishers` / 图 API 失败回退 `?` / 每流阈值 / 明细只超每流阈值才挂 ⚠ / 心跳 age=-）（共 88 条） |
+| `hunter_bringup/scripts/hunter_sil_round_wait.py` | `--allow-stale`、超龄默认阻断、超时 rc=3 文案区分「只见到超龄旧轮」 |
+| `hunter_bringup/scripts/hunter_sil_up.sh` | 头部 V0.3.7；`--allow-stale-round`；⓪ 探针数组传参；⑥ 按最后会话锚点切分统计 + 档 1 文案；⑦ `⚠` 与 depth<1Hz 稀疏流判读 + ✓ 条件收紧 |
+
+### 七、验证
+
+- 5 个 Python 文件 `py_compile` 通过。
+- `test_session.py`（裸 runner）：`SESSION_OK: 34 tests` 全绿（含新增时间戳回退用例）。
+- `test_sil_bridge_node.py`（临时 shim 补 pytest 的 `caplog`/`monkeypatch`，本机无 pytest）：88 条中 86 通过、2 条失败——`test_load_config_nested_yaml_override` / `test_load_config_flat_yaml_and_missing_file`，根因为本机 `ModuleNotFoundError: No module named 'yaml'`（既有环境依赖，与本次改动无关）；7 条新增全部通过。
+- `hunter_sil_up.sh`：已校验 LF 行尾、首行 `#!/usr/bin/env bash`、脚本与桥接源码中 `⚠` 均为 U+26A0。
+- ⚠ **本机 Windows 无 bash / WSL 发行版**：`hunter_sil_up.sh` 与 `hunter_sil_round_wait.py` 未做 `bash -n` / 实跑校验，上车前必须先跑一次（见第八节）。
+
+### 八、未闭环
+
+1. **`bash -n` 未做** —— 本机无 bash；车端跑 `bash -n src/hunter_bringup/scripts/hunter_sil_up.sh && python3 -m py_compile src/hunter_bringup/scripts/hunter_sil_round_wait.py` 是最终确认。
+2. **⑦ 深度稀疏阈值（1Hz）是经验值** —— 若某地图/场景本就只要深度低频，后续可提为环境变量。
+3. **`count_publishers` 在车端 rclpy 版本上的表现待现场确认** —— 本次单测用假节点覆盖；若现场仍为 `?`，`ros2 topic info -v /cmd_vel` 可取 `Publisher count`。
+4. **仿真端限流丢弃 / 录制挤占属跨仓** —— 车端只用 ⑦ + 面板定位；恢复配置需在仿真侧落地（第五节）。
+5. **评估口径分母未确认**（场景 `desired=0.0/3.0` vs 车端 1.2）—— 场景 `ego_speed_stuck: desired=0.0 m/s actual=0.00` 属场景 brake 噪声，改速前仍须确认。
+6. `障碍=DBL_MAX` 用 `%.2f` 打印应改 `inf`/`无`（V0.3.3 遗留）。
+
+### 九、文档同步
+
+三册版本头升 **V2.60**（基线 V0.3.7）。
+
 
 
 

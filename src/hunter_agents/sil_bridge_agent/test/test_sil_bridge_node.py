@@ -174,6 +174,11 @@ class FakeNode:
         self.pubs = []
         self.subs = []
         self.destroyed = False
+        # V0.3.7：/cmd_vel 发布者数改走 Node.count_publishers()（原 get_publisher_count 不可用）
+        self.publisher_counts = {}
+
+    def count_publishers(self, topic):
+        return int(self.publisher_counts.get(topic, 0))
 
     def create_publisher(self, msg_type, topic, qos):
         pub = FakePublisher(msg_type, topic, qos)
@@ -780,6 +785,92 @@ def test_rate_limit_drops_excess_frames() -> None:
     assert agent.limiter.dropped.get("lidar") == 4
 
 
+def test_rate_limit_uses_frame_timestamp_not_processing_time() -> None:
+    """V0.3.7：同批积压帧（处理时刻挤在微秒级）按帧自身时间戳放行，不得砍半。"""
+    agent = _agent(lidar_fps=10.0)
+    _boot(agent)
+    raw = _env("lidar", _lidar_payload([(1.0, 2.0, 3.0, 4.0)]), {"point_bytes": 16})
+    base = time.time() - 5.0
+    for i in range(10):
+        agent.on_message(raw, TOPIC, frame_ts=base + i * 0.1)
+    assert len(agent.publishers["lidar"].published) == 10
+    assert agent.limiter.dropped.get("lidar", 0) == 0
+
+
+def test_rate_limited_frame_still_refreshes_sensor_timestamp() -> None:
+    """V0.3.7：被限频丢的帧同样证明链路在来数据，note_sensor 必须在限频之前。"""
+    agent = _agent(lidar_fps=5.0)                    # 200ms 间隔，余量充足
+    _boot(agent)
+    raw = _lidar_payload([(1.0, 2.0, 3.0, 4.0)])
+    _feed(agent, "lidar", raw, {"point_bytes": 16})
+    assert len(agent.publishers["lidar"].published) == 1
+    t0 = agent.session._last_sensor_ts
+    assert t0 is not None
+    time.sleep(0.05)
+    _feed(agent, "lidar", raw, {"point_bytes": 16})  # 50ms < 200ms → 被限频丢
+    assert len(agent.publishers["lidar"].published) == 1
+    assert agent.limiter.dropped.get("lidar") == 1
+    assert agent.session._last_sensor_ts > t0
+
+
+# ---------------------------------------------------------------------------
+# 数据可观测性（V0.3.7）
+# ---------------------------------------------------------------------------
+def test_publisher_audience_uses_count_publishers() -> None:
+    """V0.3.7：/cmd_vel 发布者改走 Node.count_publishers（现场恒为 ?）。"""
+    agent = _agent()
+    agent.ros_node.publisher_counts["/cmd_vel"] = 2
+    out = agent._publisher_audience()
+    assert "/cmd_vel 发布者=2" in out
+
+
+def test_publisher_audience_cmd_vel_unknown_when_graph_fails() -> None:
+    agent = _agent()
+
+    def _boom(topic):
+        raise RuntimeError("graph unavailable")
+
+    agent.ros_node.count_publishers = _boom
+    out = agent._publisher_audience()
+    assert "/cmd_vel 发布者=?" in out
+
+
+def test_stream_age_limit_is_per_stream() -> None:
+    """V0.3.7：阈值 = max(1000ms, 3×周期)，不再用 500ms 会话看门狗判所有流。"""
+    agent = _agent(lidar_fps=10.0, rgb_fps=2.0, depth_fps=1.0, imu_fps=50.0)
+    assert agent._stream_age_limit_ms("depth", 500.0) == 3000.0
+    assert agent._stream_age_limit_ms("rgb", 500.0) == 1500.0
+    assert agent._stream_age_limit_ms("lidar", 500.0) == 1000.0
+    assert agent._stream_age_limit_ms("imu", 500.0) == 1000.0
+    agent.config["depth_fps"] = 0.0                 # 未配置限频 → 回退会话看门狗
+    assert agent._stream_age_limit_ms("depth", 500.0) == 500.0
+
+
+def test_sil_detail_marks_age_only_beyond_stream_limit(caplog) -> None:
+    """V0.3.7：depth 400ms 不再被 500ms 看门狗误标；超过每流阈值才挂 ⚠。"""
+    now = time.time()
+    agent = _agent(depth_fps=1.0)                    # 阈值 3000ms
+    _boot(agent)
+    agent.telemetry.note_recv("depth", now - 0.4)
+    agent.telemetry.note_pub("depth")
+    agent.telemetry._win_start = now - 10.0
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._log_sil_detail(now)
+    rows = [r.getMessage() for r in caplog.records if " 深度图 " in r.getMessage()]
+    assert len(rows) == 1 and "距上次到达超看门狗" not in rows[0]
+
+    caplog.clear()
+    agent2 = _agent(depth_fps=1.0)
+    _boot(agent2)
+    agent2.telemetry.note_recv("depth", now - 3.5)   # 3500ms > 3000ms
+    agent2.telemetry.note_pub("depth")
+    agent2.telemetry._win_start = now - 10.0
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent2._log_sil_detail(now)
+    rows = [r.getMessage() for r in caplog.records if " 深度图 " in r.getMessage()]
+    assert len(rows) == 1 and "距上次到达超看门狗" in rows[0]
+
+
 # ---------------------------------------------------------------------------
 # 控制回传
 # ---------------------------------------------------------------------------
@@ -1180,6 +1271,16 @@ def test_waypoint_other_oserror_has_no_chown_hint(monkeypatch, caplog) -> None:
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "航点文件装载失败" in text
     assert "chown" not in text
+
+
+def test_heartbeat_age_none_prints_dash(caplog) -> None:
+    """V0.3.7：无帧时原打「传感器 age=Nones」⇒ ⑥ 取不到 age 静默失效；改打 '-'。"""
+    agent = _agent()
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._log_discovery_heartbeat(now=time.time())
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "传感器 age=-" in text
+    assert "Nones" not in text
 
 
 def test_discovery_heartbeat_reports_state(caplog) -> None:

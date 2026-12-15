@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.5）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.7）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -19,6 +19,7 @@
 #   bash hunter_sil_up.sh --no-verify     # 跳过 /cmd_vel 频率验证
 #   bash hunter_sil_up.sh --no-wait-round # 跳过「等当轮主题」闸门（仿真侧确认已起时应急）
 #   bash hunter_sil_up.sh --no-clean      # 不清上一轮残留的 sil_bridge（默认会清）
+#   bash hunter_sil_up.sh --allow-stale-round  # ⓪ 放行超龄旧轮（确知旧轮仍在写时应急）
 #   HUNTER_SIL_AUTO_ARM=0 bash hunter_sil_up.sh   # 等价 --no-arm
 #
 #   每轮末尾有两道「速度对账」闸门（V0.2.20）：③a 回显节点自报的直行速度上限，
@@ -47,6 +48,13 @@
 #   深度那条启动噪声，而同一轮面板 depth 实测 16.5Hz、rgb 15.8Hz、lidar 30.8Hz（运行期健康）。
 #   本版把深度判据改为 ≥ GATE6_DEPTH_NA_MIN（默认 5），且档 8 命中时按**实际命中的条件**
 #   分支输出证据，不再一律搬 16:34 那轮的 98% 丢弃数据；首判另加噪声提示。
+#   V0.3.7 修三处判据缺陷（2026-12-15 现场）：
+#   ① ⑥ 原统计整份日志 ⇒ 把上一轮绑旧轮空转的 25 条「SIL 无会话」算进当轮，档 1/兜底误报；
+#      改为只统计「最近一次 SIL 会话开始 / 订阅收敛」之后的日志（切临时文件扫描）；
+#   ② ⑦ 原绿灯只看 4 个标记，明细行已带 `⚠ 距上次到达超看门狗` 仍打 ✓；改为把 `⚠` 也计入，
+#      并对 depth 实测 < 1Hz（0.0/0.1Hz 稀疏）单独打 △ 指向仿真端 EDGE_LINK_DEPTH_FPS；
+#   ③ ⓪ 对「只见到超龄旧轮」原只告警不阻断（现场空转 ~250s 才被 ⑥ 判白跑）；
+#      V0.3.7 起默认阻断（探针继续轮询到超时 rc=3），应急用 --allow-stale-round 放行。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -55,7 +63,8 @@
 #   HUNTER_SIL_LOG      launch 日志（默认 /tmp/hunter_sil_up.log）
 #   HUNTER_SIL_BOOT_TIMEOUT  等「SIL 会话开始」的秒数（默认 300；仿真端还没起会一直等）
 #   HUNTER_SIL_ROUND_TIMEOUT ⓪ 等当轮 carla.*.edge_sensor 出现的秒数（默认 300）
-#   HUNTER_SIL_ROUND_MAX_AGE ⓪ 最新轮 sim_id 时间戳允许的最大年龄（默认 900s，超出只告警）
+#   HUNTER_SIL_ROUND_MAX_AGE ⓪ 最新轮 sim_id 时间戳允许的最大年龄（默认 900s，超出默认阻断；
+#                           确知旧轮仍在写时用 --allow-stale-round 放行）
 #   HUNTER_SIL_ARM_DELAY     会话建立后等多少秒再发起巡航（默认 2；留给 TF/odom 起来）
 #   HUNTER_SIL_ARM_RETRIES   巡航服务重试次数（默认 15，每次间隔 2s；检测到 auto_mission
 #                            崩溃则立即停手并摘日志，不再白耗剩余轮次）
@@ -179,6 +188,7 @@ do_arm="${HUNTER_SIL_AUTO_ARM:-1}"
 do_verify=1
 do_wait_round=1
 do_clean=1
+round_allow_stale=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -186,6 +196,7 @@ while [ $# -gt 0 ]; do
     --no-verify)  do_verify=0; shift ;;
     --no-wait-round) do_wait_round=0; shift ;;
     --no-clean)   do_clean=0; shift ;;
+    --allow-stale-round) round_allow_stale=1; shift ;;
     --log)        LOG_FILE="${2:?--log 需要路径}"; shift 2 ;;
     --boot-timeout) BOOT_TIMEOUT="${2:?--boot-timeout 需要秒数}"; shift 2 ;;
     --round-timeout) ROUND_TIMEOUT="${2:?--round-timeout 需要秒数}"; shift 2 ;;
@@ -300,12 +311,17 @@ if [ "$do_wait_round" -eq 1 ]; then
     warn "⓪ 未找到 $PROBE，跳过当轮主题闸门（请确认 scripts 目录完整安装）"
   else
     log "⓪ 等当轮 carla.*.edge_sensor 出现（超时 ${ROUND_TIMEOUT}s；--no-wait-round 可跳过）"
-    python3 "$PROBE" --timeout "$ROUND_TIMEOUT" --max-age "$ROUND_MAX_AGE"
+    probe_args=(--timeout "$ROUND_TIMEOUT" --max-age "$ROUND_MAX_AGE")
+    if [ "$round_allow_stale" -eq 1 ]; then
+      probe_args+=(--allow-stale)
+      log "   已加 --allow-stale-round：超龄旧轮也放行（仅应急）"
+    fi
+    python3 "$PROBE" "${probe_args[@]}"
     rc=$?
     case "$rc" in
       0) log "⓪ 当轮主题已就绪，继续起栈" ;;
       2) warn "⓪ 探针环境不具备（见上），跳过闸门直接起栈：此时可能先绑到旧轮" ;;
-      3) die "⓪ 等不到当轮主题：仿真端还没起、或车端主体对 carla.* 无 DESCRIBE/READ ACL。先起仿真实例（确认它跑的是「真 SIL」），再重跑本脚本；应急可加 --no-wait-round" 3 ;;
+      3) die "⓪ 等不到可用的当轮主题：仿真端还没起（或只见到上一轮遗留的超龄旧主题，绑上它本轮白跑）、或车端主体对 carla.* 无 DESCRIBE/READ ACL。先起仿真实例（确认它在跑「真 SIL」且当轮 carla.{sim_id}.edge_sensor 已创建），再重跑本脚本；确知旧轮仍在写可加 --allow-stale-round 放行，或 --no-wait-round 跳过闸门" 3 ;;
       *) warn "⓪ 探针异常退出（rc=$rc），跳过闸门继续起栈" ;;
     esac
   fi
@@ -381,30 +397,46 @@ gate6_link_check() {
   local n_lidar_to n_vision_to n_odom_to n_nosession all_stop dead_round
   local sensor_age_ms sensor_age_s
   local n_depth_na perc_to_min nosess_cnt_min depth_na_min
+  local anchor_ln cut_tmp scan_file
   perc_to_min="${GATE6_PERCEPTION_TO_MIN:-10}"
   nosess_cnt_min="${GATE6_NOSESSION_COUNT_MIN:-20}"
   depth_na_min="${GATE6_DEPTH_NA_MIN:-5}"
-  n_stall="$(grep -c 'ESTOP（/chassis/state 断流' "$LOG_FILE" 2>/dev/null || true)"
-  n_estop="$(grep -c 'ESTOP（/emergency_stop 收到急停信号' "$LOG_FILE" 2>/dev/null || true)"
-  n_fault="$(grep -c 'ESTOP（底盘故障' "$LOG_FILE" 2>/dev/null || true)"
-  n_paused="$(grep -c '\[巡航\] 已暂停' "$LOG_FILE" 2>/dev/null || true)"
+  # V0.3.7：只统计**最近一轮**——从日志里最后一个「SIL 会话开始：」或「SIL 订阅收敛：」
+  #   起切分（2026-12-15 现场：仿真新轮未创建时起栈，桥接绑 7 天前旧轮空转 ~250s，
+  #   旧轮期间打的 25 条「SIL 链路：无会话」被整份日志统计进当轮，⑥ 档 1/兜底误报）。
+  anchor_ln="$(grep -nE 'SIL 会话开始：|SIL 订阅收敛：' "$LOG_FILE" 2>/dev/null \
+    | tail -n 1 | cut -d: -f1)"
+  cut_tmp=""; scan_file="$LOG_FILE"
+  if [ -n "${anchor_ln:-}" ]; then
+    cut_tmp="${TMPDIR:-/tmp}/hunter_sil_gate6.$$"
+    if tail -n +"$anchor_ln" "$LOG_FILE" >"$cut_tmp" 2>/dev/null; then
+      scan_file="$cut_tmp"
+    else
+      rm -f "$cut_tmp" 2>/dev/null || true
+      cut_tmp=""
+    fi
+  fi
+  n_stall="$(grep -c 'ESTOP（/chassis/state 断流' "$scan_file" 2>/dev/null || true)"
+  n_estop="$(grep -c 'ESTOP（/emergency_stop 收到急停信号' "$scan_file" 2>/dev/null || true)"
+  n_fault="$(grep -c 'ESTOP（底盘故障' "$scan_file" 2>/dev/null || true)"
+  n_paused="$(grep -c '\[巡航\] 已暂停' "$scan_file" 2>/dev/null || true)"
   : "${n_stall:=0}" "${n_estop:=0}" "${n_fault:=0}" "${n_paused:=0}"
 
   # V0.3.3：四流同停判据（仿真端整体停写）+ 无会话 / 传感器 age（绑到已停写旧轮）
   # ⚠ 方括号必须转义：grep -c '[巡航] 已暂停' 在 BRE 下 [巡航] 是字符类，恒不命中。
-  n_lidar_to="$(grep -c '点云数据超时' "$LOG_FILE" 2>/dev/null || true)"
-  n_vision_to="$(grep -c '彩色图像超时' "$LOG_FILE" 2>/dev/null || true)"
-  n_odom_to="$(grep -c 'FAST-LIO2 /Odometry 超时' "$LOG_FILE" 2>/dev/null || true)"
-  n_nosession="$(grep -c 'SIL 链路：无会话' "$LOG_FILE" 2>/dev/null || true)"
+  n_lidar_to="$(grep -c '点云数据超时' "$scan_file" 2>/dev/null || true)"
+  n_vision_to="$(grep -c '彩色图像超时' "$scan_file" 2>/dev/null || true)"
+  n_odom_to="$(grep -c 'FAST-LIO2 /Odometry 超时' "$scan_file" 2>/dev/null || true)"
+  n_nosession="$(grep -c 'SIL 链路：无会话' "$scan_file" 2>/dev/null || true)"
   : "${n_lidar_to:=0}" "${n_vision_to:=0}" "${n_odom_to:=0}" "${n_nosession:=0}"
-  n_depth_na="$(grep -cE '深度图未就绪|深度图失效' "$LOG_FILE" 2>/dev/null || true)"
+  n_depth_na="$(grep -cE '深度图未就绪|深度图失效' "$scan_file" 2>/dev/null || true)"
   : "${n_depth_na:=0}"
   all_stop=0; dead_round=0; sensor_age_ms=""; sensor_age_s=""
   if [ "$n_stall" -gt 0 ] && [ "$n_lidar_to" -gt 0 ] \
      && [ "$n_vision_to" -gt 0 ] && [ "$n_odom_to" -gt 0 ]; then
     all_stop=1
   fi
-  sensor_age_ms="$(grep -oE '传感器 age=[0-9.]+ms' "$LOG_FILE" 2>/dev/null \
+  sensor_age_ms="$(grep -oE '传感器 age=[0-9.]+ms' "$scan_file" 2>/dev/null \
     | tail -n 1 | grep -oE '[0-9.]+' | head -n 1)"
   if [ -n "${sensor_age_ms:-}" ]; then
     sensor_age_s="$(awk -v ms="$sensor_age_ms" 'BEGIN{ printf "%.1f", ms/1000 }')"
@@ -417,16 +449,16 @@ gate6_link_check() {
   # V0.3.2：末次断流的时刻 / age / 之后是否恢复 —— 用于区分「运行期断流」与「收尾断流」
   last_stall_ln=""; last_stall_line=""; last_stall_ts=""; last_stall_age=""
   n_recover=0; is_tail=0; tail_gap=""
-  last_stall_ln="$(grep -n 'ESTOP（/chassis/state 断流' "$LOG_FILE" 2>/dev/null \
+  last_stall_ln="$(grep -n 'ESTOP（/chassis/state 断流' "$scan_file" 2>/dev/null \
     | tail -n 1 | cut -d: -f1)"
   if [ -n "${last_stall_ln:-}" ]; then
-    last_stall_line="$(sed -n "${last_stall_ln}p" "$LOG_FILE" 2>/dev/null || true)"
+    last_stall_line="$(sed -n "${last_stall_ln}p" "$scan_file" 2>/dev/null || true)"
     last_stall_ts="$(printf '%s\n' "$last_stall_line" \
       | grep -oE '\[[0-9]{10}\.[0-9]+\]' | head -n 1 | tr -d '[]')"
     last_stall_age="$(printf '%s\n' "$last_stall_line" \
       | grep -oE 'age=[0-9.]+' | head -n 1 | cut -d= -f2)"
     n_recover="$(awk -v ln="$last_stall_ln" \
-      'NR>ln && /模式切换：ESTOP → AUTO/{c++} END{print c+0}' "$LOG_FILE" 2>/dev/null || true)"
+      'NR>ln && /模式切换：ESTOP → AUTO/{c++} END{print c+0}' "$scan_file" 2>/dev/null || true)"
     : "${n_recover:=0}"
   fi
   now_ts="$(date +%s.%N 2>/dev/null || true)"
@@ -438,6 +470,9 @@ gate6_link_check() {
   fi
 
   log "⑥ SIL 链路断流自检（decision_making 三种 ESTOP 来源）［${tag}］"
+  if [ "$scan_file" != "$LOG_FILE" ]; then
+    log "   · 统计范围：仅最近一轮（自日志第 ${anchor_ln} 行「SIL 会话开始/订阅收敛」起；不把旧轮空转算进来）"
+  fi
   log "   ESTOP 计数：/chassis/state 断流 ${n_stall}｜急停 ${n_estop}｜底盘故障 ${n_fault}｜[巡航] 已暂停 ${n_paused}"
   log "   同停取证：点云超时 ${n_lidar_to}｜图像超时 ${n_vision_to}｜深度未就绪 ${n_depth_na}｜/Odometry 超时 ${n_odom_to}｜SIL 无会话 ${n_nosession}｜传感器 age ${sensor_age_s:-（无）}s"
   if [ "$dead_round" = "1" ]; then
@@ -448,14 +483,14 @@ gate6_link_check() {
     warn "     车端 auto_mission 因 /chassis/state 与 /Odometry 双断进 ESTOP，每 3s 刷「[巡航] 已暂停」空转。"
     warn "     ⚠ 这不是 ESTOP 掐死、不是巡航早退分支、不是 QoS 丢包、更不是 chassis_timeout 太紧。"
     warn "     处置：先在仿真侧重起当轮实例（确认 carla.<当轮 sim_id>.edge_sensor 已创建且在写），"
-    warn "     再重跑本脚本；⓪ 闸门对「只有超龄旧轮可见」只告警不阻断（--max-age ${ROUND_MAX_AGE}s）。"
+    warn "     再重跑本脚本；⓪ 闸门对「只有超龄旧轮可见」默认阻断（--max-age ${ROUND_MAX_AGE}s；应急 --allow-stale-round）。"
     warn "     取证："
     warn "       grep -nE 'SIL 链路|SIL 发现心跳|SIL 元数据|轮次待换' $LOG_FILE | tail -30"
     warn "       grep -oE '可见 [0-9]+ 轮' $LOG_FILE | tail -3      # 可见轮次冻结 = 没新轮"
     warn "       grep -oE '订阅=carla\.[^,]*' $LOG_FILE | tail -1    # 订阅锁在哪个 sim_id"
     warn "       ros2 topic hz /Odometry --window 50 | tail -2"
     warn "       ros2 topic hz /perception/fused_objects --window 50 | tail -2"
-    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+    grep -n '模式切换' "$scan_file" 2>/dev/null | tail -6 | sed 's/^/     | /'
   elif [ "$n_stall" -gt 0 ] && [ "$all_stop" = "1" ]; then
     warn "   △ /chassis/state **仿真端整体停写** ${n_stall} 次（四流同停，已定性）—— 不算桥接故障"
     warn "     末次断流：T=${last_stall_ts:-（取不到）} age=${last_stall_age:-（取不到）}s"
@@ -468,7 +503,7 @@ gate6_link_check() {
     warn "     ⚠ 别再用未转义的 grep -c '[巡航] 已暂停' 数这条（BRE 字符类，恒不命中）。"
     warn "     时间窗复核（把 T=${last_stall_ts:-1796704621.686} 代入）："
     warn "       awk -F'[][]' -v T=\"\${T}\" '\$6>T-5 && \$6<T+5' $LOG_FILE | head -40"
-    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+    grep -n '模式切换' "$scan_file" 2>/dev/null | tail -6 | sed 's/^/     | /'
   elif [ "$n_stall" -gt 0 ] && [ "$is_tail" = "1" ] && [ "$n_recover" -eq 0 ]; then
     warn "   △ /chassis/state **收尾断流** ${n_stall} 次 —— 不算「巡航被掐死」"
     warn "     末次断流：T=${last_stall_ts:-（取不到）} age=${last_stall_age:-（取不到）}s；"
@@ -482,7 +517,7 @@ gate6_link_check() {
     warn "       awk -F'[][]' -v T=\"\${T}\" '\$6>T-5 && \$6<T+5' $LOG_FILE | head -40"
     warn "       grep -oE '\\[[0-9]{10}\\.[0-9]+\\]' $LOG_FILE | tr -d '[]' | tail -1   # 日志最后时刻"
     warn "       grep -nE 'SIL 链路|SIL 发现心跳|SIL 元数据|轮次待换|会话结束|断流|watchdog' $LOG_FILE | tail -40"
-    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+    grep -n '模式切换' "$scan_file" 2>/dev/null | tail -6 | sed 's/^/     | /'
   elif [ "$n_stall" -gt 0 ]; then
     warn "   × /chassis/state 运行期断流 ${n_stall} 次 → ESTOP，巡航被掐死"
     warn "     sil_bridge 从 Kafka ego_state 流发 /chassis/state，秒级空洞会撞穿 chassis_timeout"
@@ -499,16 +534,16 @@ gate6_link_check() {
     warn "       grep -nE 'SIL 链路|SIL 发现心跳|SIL 元数据|watchdog|巡检' $LOG_FILE | tail -30"
     warn "       # 时间窗（V0.3.2 更正：awk -F'[][]' 下时间戳是 \$6，不是 \$2）："
     warn "       awk -F'[][]' -v T=\"\${T}\" '\$6>T-5 && \$6<T+5' $LOG_FILE | head -40"
-    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+    grep -n '模式切换' "$scan_file" 2>/dev/null | tail -6 | sed 's/^/     | /'
   elif [ "$n_estop" -gt 0 ]; then
     warn "   × /emergency_stop 急停信号 ${n_estop} 次 → ESTOP"
     warn "     发布者只可能是 command_agent（平台指令）或 auto_mission（障碍物自触发）："
     warn "       ros2 topic info -v /estop ; ros2 topic echo /estop --once"
-    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+    grep -n '模式切换' "$scan_file" 2>/dev/null | tail -6 | sed 's/^/     | /'
   elif [ "$n_fault" -gt 0 ]; then
     warn "   × 底盘故障 ${n_fault} 次 → ESTOP"
     warn "     ros2 topic echo /chassis/state --once   # 看 fault_code 与 vehicle_state"
-    grep -n '模式切换' "$LOG_FILE" 2>/dev/null | tail -6 | sed 's/^/     | /'
+    grep -n '模式切换' "$scan_file" 2>/dev/null | tail -6 | sed 's/^/     | /'
   elif [ "$n_nosession" -ge "$nosess_cnt_min" ] && [ -z "${sensor_age_s:-}" ]; then
     warn "   △ **SIL 无会话 ${n_nosession} 次（≥${nosess_cnt_min}）但取不到传感器 age** —— V0.3.3 档 1 判据失效"
     warn "     档 1 靠日志里的 传感器 age=…ms 折算 > ${nosess_thr}s 判「绑到已停写旧轮」；age 取不到时"
@@ -557,6 +592,9 @@ gate6_link_check() {
       warn "       持续偏高先查仿真端限流丢弃、录制体积与 rosbag 切片上传时段。"
     fi
   fi
+  if [ -n "${cut_tmp:-}" ]; then
+    rm -f "$cut_tmp" 2>/dev/null || true
+  fi
 }
 
 # ---- ⑦ 车端数据处理明细（V0.3.6）----
@@ -571,6 +609,7 @@ DETAIL_PREFIX="SIL 数据｜"
 gate7_data_check() {
   local tag="${1:-未定时刻}"
   local tmp n_rows n_zero_pub n_unrecv n_sub0 n_down0 depth_line
+  local n_warn depth_hz depth_sparse
   tmp="${TMPDIR:-/tmp}/hunter_sil_detail.$$"
   # awk 取**最后一组完整**明细行：进程还在写时最后一组可能只有窗口头几行（< 3 行），
   # 此时回落到上一组完整块，避免 ⑦ 只吐半截看不出结论。
@@ -598,8 +637,17 @@ gate7_data_check() {
   n_sub0="$(grep -cE ' (lidar|rgb|depth|imu|chassis|odom|lio_odom)=0' "$tmp" 2>/dev/null || true)"
   # 下行行是块内唯一含「帧=」的：其余行是「收=」/「发=」
   n_down0="$(grep -c '帧=0(' "$tmp" 2>/dev/null || true)"
+  # V0.3.7：明细行自身带的 ⚠ 标记（「距上次到达超看门狗」/「本窗口无帧」等）原版绿灯不看，
+  #   2026-12-15 现场 7 行里 2 行 ⚠（彩色图 562ms / 深度图 6137ms）而 ⑦ 仍打 ✓ ⇒ 自相矛盾。
+  n_warn="$(grep -c '⚠' "$tmp" 2>/dev/null || true)"
   depth_line="$(grep ' 深度图 ' "$tmp" 2>/dev/null | tail -n 1)"
-  : "${n_rows:=0}" "${n_zero_pub:=0}" "${n_unrecv:=0}" "${n_sub0:=0}" "${n_down0:=0}"
+  depth_hz="$(printf '%s\n' "$depth_line" | sed -n 's/.*收=[0-9]*(\([0-9.][0-9.]*\)Hz).*/\1/p')"
+  depth_sparse=""
+  if [ -n "${depth_hz:-}" ] && awk -v h="$depth_hz" 'BEGIN{ exit !(h < 1.0) }'; then
+    depth_sparse=1
+  fi
+  : "${n_rows:=0}" "${n_zero_pub:=0}" "${n_unrecv:=0}" "${n_sub0:=0}" "${n_down0:=0}" "${n_warn:=0}"
+  : "${depth_hz:=}"
   rm -f "$tmp" 2>/dev/null || true
 
   if [ "$n_unrecv" -gt 0 ]; then
@@ -622,9 +670,21 @@ gate7_data_check() {
   if [ -n "${depth_line:-}" ]; then
     log "   · 深度图抽样：${depth_line#*深度图 }"
   fi
+  if [ "$n_warn" -gt 0 ]; then
+    warn "   △ 明细块内有 ${n_warn} 行带 ⚠ 标记（上面逐行有标记的即问题流）"
+    warn "     「距上次到达超看门狗」已按每流周期判定：阈值 = max(1000ms, 3×周期)，低频流不再按 500ms 误判"
+    warn "     「本窗口无帧」= 该流本窗口一帧未到；看整轮终判是否持续。"
+    warn "     取证：grep 'SIL 数据｜' $LOG_FILE | tail -20"
+  fi
+  if [ -n "${depth_sparse:-}" ]; then
+    warn "   △ 深度图实测仅 ${depth_hz}Hz（< 1Hz，稀疏）：vision_perception 基本拿不到深度"
+    warn "     先查仿真端：EDGE_LINK_DEPTH_FPS（0.1≈关闭，先提到 1 再看面板流表实际 Hz / 限流丢弃）、"
+    warn "     录制体积与 rosbag 切片上传时段；改 .env 后必须重启 huntersim up。"
+  fi
   if [ "$n_zero_pub" -eq 0 ] && [ "$n_unrecv" -eq 0 ] \
-     && [ "$n_sub0" -eq 0 ] && [ "$n_down0" -eq 0 ]; then
-    log "   ✓ ${n_rows} 条流均有收有发、下游有人接、下行有帧（明细块无标记）"
+     && [ "$n_sub0" -eq 0 ] && [ "$n_down0" -eq 0 ] \
+     && [ "$n_warn" -eq 0 ] && [ -z "${depth_sparse:-}" ]; then
+    log "   ✓ ${n_rows} 条流均有收有发、下游有人接、下行有帧（明细块无 ⚠ 标记，深度实测 ${depth_hz:-?}Hz）"
   fi
   log "   · 明细每 stream_detail_interval_s（默认 10s）一组；整轮终判看桥接退出前最后一组。"
   return 0

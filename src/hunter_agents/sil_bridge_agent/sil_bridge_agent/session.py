@@ -445,7 +445,11 @@ class StreamRateLimiter:
         self._lock = threading.Lock()
 
     def allow(self, stream: str, now: Optional[float] = None) -> bool:
-        """是否放行该帧（放行则刷新时间戳；限频丢弃计入诊断）。"""
+        """是否放行该帧（放行则刷新时间戳；限频丢弃计入诊断）。
+
+        ``now``：判定用时间戳（秒）。生产路径传**帧自身时间戳**（Kafka 消息 timestamp，
+        见 ``SilBridgeAgent.on_message``）；缺省/无时间戳时取当前处理时刻。
+        """
         now = time.time() if now is None else now
         fps = self._fps.get(stream, 0.0)
         with self._lock:
@@ -459,6 +463,13 @@ class StreamRateLimiter:
             #   被算成「早到」而丢弃——上行 10Hz 配限频 10Hz 会退化成约 5Hz，
             #   表现为感知输入莫名减半且无任何报错。
             tol = max(1e-9, abs(now) * 1e-15)
+            # V0.3.7：``now`` 在生产路径是**帧自身时间戳**（Kafka msg timestamp），不是处理
+            #   时刻——poll 批量出队时处理时刻挤在微秒级，会把低于上限的流砍半。
+            #   帧时间戳来自仿真机墙钟（与车端未对齐）：绝对值不可比、相邻差可用；
+            #   若出现回退（乱序/时钟回拨），重置基线并放行，避免整条流被永久丢。
+            if last is not None and now < last:
+                self._last[stream] = now
+                return True
             if last is not None and (now - last) < interval - tol:
                 self._dropped[stream] = self._dropped.get(stream, 0) + 1
                 return False

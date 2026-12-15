@@ -15,10 +15,13 @@
 
 出口
 ----
-- ``0``：broker 上已有匹配主题。stdout 打印最新轮次与「sim_id 时间戳的年龄」；
-  年龄超过 ``--max-age`` 时**只告警不失败**（可能是仿真确实跑了很久，最终判断留给人）。
-- ``3``：超时仍一个都没有（仿真端没起 / 车端主体对 ``carla.*`` 无 DESCRIBE ACL /
-  ``bootstrap.servers`` 指到另一个集群）。
+- ``0``：broker 上有匹配主题，且最新轮**未超龄**（或显式给了 ``--allow-stale``）。
+  stdout 打印最新轮次与「sim_id 时间戳的年龄」。
+- ``3``：超时仍没有可用当轮——一个主题都没有，或**只见到超龄旧轮**。
+  V0.3.7 起，最新轮年龄超过 ``--max-age`` 默认**不算就绪、继续轮询**（2026-12-15 现场：
+  仿真新轮还没创建时脚本已起，桥接绑到 7 天前的旧轮空转约 250s，⑥ 档 1 只能事后判「本轮白跑」
+  ⇒ 改为起栈前就挡住）。确知旧轮还在写时才用 ``--allow-stale`` 放行（等价于脚本的
+  ``--allow-stale-round``）。
 - ``2``：环境不具备（缺 ``confluent_kafka`` / ``hunter_kafka`` / 凭据文件）。
   调用方应**降级跳过**本闸门——不能因为它把联调挡住。
 """
@@ -42,7 +45,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="总等待时长（秒），超时退出码 3")
     parser.add_argument("--poll", type=float, default=5.0, help="巡检间隔（秒）")
     parser.add_argument("--max-age", type=float, default=900.0,
-                        help="最新轮 sim_id 时间戳允许的最大年龄（秒），超出只告警")
+                        help="最新轮 sim_id 时间戳允许的最大年龄（秒），超出默认阻断（继续等到超时 rc=3）")
+    parser.add_argument("--allow-stale", action="store_true",
+                        help="超龄轮也放行（只告警返回 0）；缺省超龄不算就绪")
     parser.add_argument("--regex", default=DEFAULT_REGEX, help="主题名正则")
     parser.add_argument("--properties", default="",
                         help="kafka.properties（默认取 /etc/hunter/kafka/kafka.properties）")
@@ -115,6 +120,8 @@ def main(argv=None) -> int:
     deadline = time.monotonic() + max(0.0, args.timeout)
     attempt = 0
     last_error = ""
+    stale_warned = False
+    seen_stale = ""                     # 最近一次只见到的超龄旧轮，超时文案要用
     while True:
         attempt += 1
         try:
@@ -126,28 +133,53 @@ def main(argv=None) -> int:
             newest = topics[-1]
             age = _age_s(newest)
             age_txt = "未知" if age < 0 else "%.0fs" % age
-            sys.stdout.write("%s (创建于 %s 前，可见 %d 轮)\n" % (newest, age_txt, len(topics)))
-            sys.stdout.flush()
-            if age >= 0 and args.max_age > 0 and age > args.max_age:
+            stale = age >= 0 and args.max_age > 0 and age > args.max_age
+            if not stale or args.allow_stale:
+                sys.stdout.write("%s (创建于 %s 前，可见 %d 轮)\n" % (newest, age_txt, len(topics)))
+                sys.stdout.flush()
+                if stale:
+                    sys.stderr.write(
+                        "[round] ! 最新轮创建于 %.0fs 前，已超过 --max-age %.0fs："
+                        "该轮可能已停写（仿真没在跑）。--allow-stale 放行：继续起栈会先绑到它，"
+                        "等 5s 巡检自行换轮。\n" % (age, args.max_age))
+                elif not args.quiet:
+                    _log(args.quiet, "当轮主题已在 broker 上，可以起栈")
+                return 0
+            # V0.3.7：超龄旧轮默认不算就绪——继续轮询等新当轮出现，只提示一次
+            seen_stale = "%s（创建于 %s 前，可见 %d 轮）" % (newest, age_txt, len(topics))
+            if not stale_warned:
+                stale_warned = True
                 sys.stderr.write(
-                    "[round] ! 最新轮创建于 %.0fs 前，已超过 --max-age %.0fs："
-                    "该轮可能已停写（仿真没在跑）。继续起栈会先绑到它，等 5s 巡检自行换轮。\n"
-                    % (age, args.max_age))
-            elif not args.quiet:
-                _log(args.quiet, "当轮主题已在 broker 上，可以起栈")
-            return 0
+                    "[round] ! 最新轮 %s 创建于 %.0fs 前，已超过 --max-age %.0fs："
+                    "该轮可能已停写（仿真没在跑），默认不当作当轮放行，继续等待新轮出现。\n"
+                    "        确知旧轮还在写可用 --allow-stale（脚本：--allow-stale-round）放行。\n"
+                    % (newest, age, args.max_age))
 
         if time.monotonic() >= deadline:
             detail = ("；最近一次查询失败：%s" % last_error) if last_error else ""
-            sys.stderr.write(
-                "[round] × 等 %.0fs 仍无 carla.*.edge_sensor%s\n"
-                "        按序查：① 仿真端是否在做「真 SIL」且实例已启动；"
-                "② 车端主体对 carla.* 是否有 DESCRIBE/READ ACL（被拒时 metadata 不返回该主题）；"
-                "③ kafka.properties 的 bootstrap.servers 是否指到同一个集群。\n"
-                % (args.timeout, detail))
+            if seen_stale:
+                sys.stderr.write(
+                    "[round] × 等 %.0fs 只见到超龄旧轮，未见当轮新主题%s\n"
+                    "        最近可见：%s\n"
+                    "        按序查：① 仿真端当轮实例是否已启动并在写（超龄旧轮=上一轮遗留，绑上它本轮白跑）；"
+                    "② 车端主体对 carla.* 是否有 DESCRIBE/READ ACL；"
+                    "③ kafka.properties 的 bootstrap.servers 是否指到同一个集群。\n"
+                    "        应急（确知旧轮仍在写）：重跑本脚本加 --allow-stale-round。\n"
+                    % (args.timeout, detail, seen_stale))
+            else:
+                sys.stderr.write(
+                    "[round] × 等 %.0fs 仍无 carla.*.edge_sensor%s\n"
+                    "        按序查：① 仿真端是否在做「真 SIL」且实例已启动；"
+                    "② 车端主体对 carla.* 是否有 DESCRIBE/READ ACL（被拒时 metadata 不返回该主题）；"
+                    "③ kafka.properties 的 bootstrap.servers 是否指到同一个集群。\n"
+                    % (args.timeout, detail))
             return 3
-        _log(args.quiet, "第 %d 次巡检：暂无主题，%.0fs 后再试（剩 %.0fs）"
-             % (attempt, args.poll, max(0.0, deadline - time.monotonic())))
+        if seen_stale:
+            _log(args.quiet, "第 %d 次巡检：只见超龄旧轮，继续等当轮，%.0fs 后再试（剩 %.0fs）"
+                 % (attempt, args.poll, max(0.0, deadline - time.monotonic())))
+        else:
+            _log(args.quiet, "第 %d 次巡检：暂无主题，%.0fs 后再试（剩 %.0fs）"
+                 % (attempt, args.poll, max(0.0, deadline - time.monotonic())))
         time.sleep(max(0.1, args.poll))
 
 

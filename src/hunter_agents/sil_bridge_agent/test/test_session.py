@@ -419,6 +419,17 @@ def test_rate_limiter_zero_or_unknown_means_unlimited() -> None:
     assert lim.dropped == {}
 
 
+def test_rate_limiter_resets_baseline_on_backwards_timestamp() -> None:
+    """V0.3.7：帧时间戳回退（乱序/时钟回拨）须重置基线并放行，不能永久丢流。"""
+    lim = StreamRateLimiter({"lidar": 10.0})
+    assert lim.allow("lidar", now=200.0) is True
+    assert lim.allow("lidar", now=199.9) is True       # 回退 → 重置基线并放行
+    assert lim.dropped == {}
+    assert lim.allow("lidar", now=199.95) is False     # 新基线之后不足一个周期仍需限频
+    assert lim.dropped == {"lidar": 1}
+    assert lim.allow("lidar", now=200.05) is True      # 距新基线 0.15s ≥ 0.1s
+
+
 def test_rate_limiter_dropped_is_copy() -> None:
     lim = StreamRateLimiter({"lidar": 10.0})
     lim.allow("lidar", now=100.0)
