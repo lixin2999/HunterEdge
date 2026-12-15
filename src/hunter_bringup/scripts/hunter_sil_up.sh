@@ -74,6 +74,7 @@
 #                            ⇒ 每轮首判必然误报；2026-12-08 17:07 那轮即此坑（V0.3.5）
 #   GATE6_NOSESSION_COUNT_MIN ⑥ 兜底：SIL 无会话计数达该值（默认 20）却取不到 `传感器 age`
 #                            ⇒ 打 △「档 1 判据失效，请人工确认」（V0.3.4）
+#   HUNTER_SIL_DETAIL_LINES  ⑦ 明细块最多回显几行（默认 14，即一组完整窗口）
 #
 # ⚠ 纪律
 #   · **先起仿真、确认当轮 carla.{sim_id}.edge_sensor 已创建，再跑本脚本**。
@@ -558,6 +559,77 @@ gate6_link_check() {
   fi
 }
 
+# ---- ⑦ 车端数据处理明细（V0.3.6）----
+# ⑥ 只能回答「有没有 ESTOP / 超时」，回答不了 SIL 最常问的那三问：
+#   **某条流是根本没到车端、还是到了解不开、还是发出去没人订？**
+# 于是 sil_bridge 每 10s 打一组自带固定前缀 `SIL 数据｜` 的明细行（收/发/丢、
+# 窗口内最大到达间隔、距上次到达、ROS 订阅者数、下行帧与失败数）；⑦ 只做两件事：
+# 把**最后一组**明细原样摊出来 + 按块内标记派生下一步动作。仍满足本脚本纪律：
+# **只 tail 日志认锚点，不新增任何 ROS 话题/服务/消息。**
+DETAIL_PREFIX="SIL 数据｜"
+
+gate7_data_check() {
+  local tag="${1:-未定时刻}"
+  local tmp n_rows n_zero_pub n_unrecv n_sub0 n_down0 depth_line
+  tmp="${TMPDIR:-/tmp}/hunter_sil_detail.$$"
+  # awk 取**最后一组完整**明细行：进程还在写时最后一组可能只有窗口头几行（< 3 行），
+  # 此时回落到上一组完整块，避免 ⑦ 只吐半截看不出结论。
+  awk -v p="$DETAIL_PREFIX" '
+    index($0, p) { cur = cur $0 "\n"; ncur++; next }
+    { if (ncur > 0) { prev = cur; nprev = ncur; cur = ""; ncur = 0 } }
+    END {
+      if (ncur >= 3) printf "%s", cur
+      else if (nprev > 0) printf "%s", prev
+      else printf "%s", cur
+    }
+  ' "$LOG_FILE" >"$tmp" 2>/dev/null || true
+
+  log "⑦ 车端数据处理明细（sil_bridge 的「${DETAIL_PREFIX}」块）［${tag}］"
+  if [ ! -s "$tmp" ]; then
+    rm -f "$tmp" 2>/dev/null || true
+    warn "   △ 日志里没有明细块：桥接版本 < V0.3.6，或 sil_bridge_params.yaml 里 stream_detail_log=false"
+    warn "     明细每 10s 一组，起栈后要等第一个窗口走完才出现（② 之后十几秒内看不到属正常）。"
+    return 0
+  fi
+  tail -n "${HUNTER_SIL_DETAIL_LINES:-14}" "$tmp" | sed 's/^/     | /'
+  n_rows="$(grep -c ' 收=' "$tmp" 2>/dev/null || true)"
+  n_zero_pub="$(grep -c '到达但零发布' "$tmp" 2>/dev/null || true)"
+  n_unrecv="$(grep -c '整场未收到帧' "$tmp" 2>/dev/null || true)"
+  n_sub0="$(grep -cE ' (lidar|rgb|depth|imu|chassis|odom|lio_odom)=0' "$tmp" 2>/dev/null || true)"
+  # 下行行是块内唯一含「帧=」的：其余行是「收=」/「发=」
+  n_down0="$(grep -c '帧=0(' "$tmp" 2>/dev/null || true)"
+  depth_line="$(grep ' 深度图 ' "$tmp" 2>/dev/null | tail -n 1)"
+  : "${n_rows:=0}" "${n_zero_pub:=0}" "${n_unrecv:=0}" "${n_sub0:=0}" "${n_down0:=0}"
+  rm -f "$tmp" 2>/dev/null || true
+
+  if [ "$n_unrecv" -gt 0 ]; then
+    warn "   × ${n_unrecv} 条流「整场未收到帧」⇒ 仿真端没发（或本轮已停写），不是车端问题"
+    warn "     先看面板该流「已发送」是否在涨；不涨就查仿真端 EDGE_LINK_*FPS / 限流丢弃 / 录制上传带宽。"
+  fi
+  if [ "$n_zero_pub" -gt 0 ]; then
+    warn "   × ${n_zero_pub} 条流「到达但零发布」⇒ 帧到了车端但解码/尺寸校验失败（车端问题）"
+    warn "     看同块「丢弃明细」的原因串：深度尺寸不符 / JPEG 解不开 / JSON 非法 / 点云字节布局不符。"
+    warn "     取证：grep -E 'SIL 上行帧丢弃' $LOG_FILE | tail -10"
+  fi
+  if [ "$n_sub0" -gt 0 ]; then
+    warn "   × ROS 订阅者出现 0：帧发出去了但下游没接（感知节点崩/未起/话题名不符）"
+    warn "     ros2 node list ; ros2 topic info -v /lidar_points"
+  fi
+  if [ "$n_down0" -gt 0 ]; then
+    warn "   △ 本窗口下行 0 帧：/cmd_vel 无发布者（巡航未启动 / 已停 / 被安全闸掐断）"
+    warn "     与 ④ 对照：④ 有 20Hz 而这里 0 ⇒ 两窗口错位；④ 也 0 ⇒ 上游压根没发。"
+  fi
+  if [ -n "${depth_line:-}" ]; then
+    log "   · 深度图抽样：${depth_line#*深度图 }"
+  fi
+  if [ "$n_zero_pub" -eq 0 ] && [ "$n_unrecv" -eq 0 ] \
+     && [ "$n_sub0" -eq 0 ] && [ "$n_down0" -eq 0 ]; then
+    log "   ✓ ${n_rows} 条流均有收有发、下游有人接、下行有帧（明细块无标记）"
+  fi
+  log "   · 明细每 stream_detail_interval_s（默认 10s）一组；整轮终判看桥接退出前最后一组。"
+  return 0
+}
+
 # ---- ① 起栈（后台，日志进文件；本脚本负责编排与收尾）----
 # shellcheck disable=SC2086
 ros2 launch hunter_bringup hunter_sil.launch.py ${HUNTER_SIL_EXTRA_ARGS:-} \
@@ -596,7 +668,7 @@ cleanup() {
 # V0.2.14：失败退出（die）也必须收尾——旧版 ② 超时直接 exit，把 ros2 launch 与其
 # sil_bridge 留成孤儿，下一轮必然被它抢占分区（就是上面 ⓪a 那段根因）。
 trap cleanup EXIT
-trap 'gate6_link_check "中断收尾"; exit 130' INT TERM
+trap 'gate6_link_check "中断收尾"; gate7_data_check "中断收尾"; exit 130' INT TERM
 
 sleep 3
 kill -0 "$LAUNCH_PID" 2>/dev/null || { tail -n 40 "$LOG_FILE"; die "ros2 launch 启动即退出（上面是日志尾部）" ; }
@@ -808,6 +880,8 @@ fi
 
 # ---- ⑥ 起栈后首判（整轮正常结束与 Ctrl+C 中断收尾还会各判一次，见 gate6_link_check）----
 gate6_link_check "起栈后首判"
+# ---- ⑦ 车端数据处理明细：此时通常只有 1 个窗口，属正常（V0.3.6）----
+gate7_data_check "起栈后首判"
 
 log "════ 编排完成：栈由本脚本托管（日志见 $LOG_FILE，Ctrl+C 优雅退出）════"
 log "后续手动命令："
@@ -820,5 +894,6 @@ rc=$?
 trap - INT TERM
 # V0.3.1：整轮正常结束后再判一次 ⑥——原版只在起栈后 ~15s 判，断流多发生在 3~4 分钟后。
 gate6_link_check "整轮结束终判"
+gate7_data_check "整轮结束终判"
 log "ros2 launch 已退出（rc=$rc）"
 exit "$rc"

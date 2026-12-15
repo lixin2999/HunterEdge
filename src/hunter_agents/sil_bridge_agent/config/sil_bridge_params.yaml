@@ -119,3 +119,19 @@ sil_bridge_agent:
     enable_health_report: false
     health_interval_s: 1.0
     stats_log_interval_s: 10.0
+
+    # ── SIL 数据处理明细（V0.3.6）──
+    # 每 interval 秒打一组 `SIL 数据｜…` 行（hunter_sil_up.sh 的 ⑦ 闸门按此前缀切块）：
+    #   ① 窗口头：订阅 Topic（实名/正则）、分区数、会话、被拒帧、本窗限频丢；
+    #   ② 逐流流水（点云/彩色图/深度图/IMU/自车真值）：收 → 发 → 丢 三层计数、
+    #      实测 Hz、窗口内最大到达间隔、距上次到达、进程累计；
+    #   ③ ROS 订阅者：每个发布器的下游数量（0 = 没人听，帧等于发入虚空）；
+    #   ④ 下行：/cmd_vel → edge_control 的帧数、末值、发送/投递失败。
+    # 存在理由：`_publish_*` 解码失败原本是静默 return，与「仿真端没发」在日志里
+    # 完全同形（面板 depth 0.0Hz 时无法判断该查仿真端限流还是查车端解码）。
+    # 退出时（Ctrl+C/systemd 重启）会再打一次 = 整轮终判。
+    # 日志量：约 8 行 / 10s，整轮 220s ≈ 180 行，可接受；嫌多以 0 关闭。
+    stream_detail_log: true
+    stream_detail_interval_s: 10.0
+    # 单流「解码/尺寸失败」告警的限频（秒）：明细行是汇总，这条是立即能看到的快照。
+    decode_warn_interval_s: 10.0

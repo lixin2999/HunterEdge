@@ -79,7 +79,7 @@ from .codec import (
     sensor_topic_candidates,
     sim_id_from_topic,
 )
-from .session import SessionState, StreamRateLimiter
+from .session import STREAM_LOG_PREFIX, SessionState, StreamRateLimiter, StreamTelemetry
 
 try:
     import rclpy
@@ -233,6 +233,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_health_report": False,    # data_agent 独占 health 1Hz，避免双发布者
     "health_interval_s": 1.0,
     "stats_log_interval_s": 10.0,
+    # ── SIL 数据处理明细（V0.3.6）──
+    # 每 `stream_detail_interval_s` 打一组 `SIL 数据｜…` 行：每条上行流的
+    # 「Kafka 收到 → 解码 → ROS 发布」三层计数、实测 Hz、窗口内最大到达间隔，
+    # 以及每个发布器的**下游订阅者数**与 /cmd_vel 的发布者数。
+    # 存在理由：`_publish_*` 解码失败原本是静默 return，与「仿真端没发」在日志里
+    # 完全同形；而「发布成功但没人订阅」同样一片绿。2026-12-08 面板 depth 0.0Hz
+    # 时，现场无法从车端日志判断该查仿真端限流还是查车端解码。
+    "stream_detail_log": True,
+    "stream_detail_interval_s": 10.0,
+    # 解码/尺寸失败的单流告警限频（秒）：明细行是汇总，这条是「立即能看到」的快照。
+    "decode_warn_interval_s": 10.0,
     # 首轮会话「秒结束」判据（V0.2.8）：绑定到的轮次在这么短时间内就 stop/断流，
     # 几乎必然是「启动瞬间可见的最新轮次其实已是停写的旧轮」。
     "startup_round_alive_s": 3.0,
@@ -307,6 +318,18 @@ class SilBridgeAgent:
         self._send_errors = 0
         self._publish_errors = 0
         self._stale_logged = False
+
+        # ── SIL 数据处理明细（V0.3.6）──
+        # telemetry 记录「Kafka 到达 → 解码 → ROS 发布」三层计数；
+        # _decode_warn_ts 给「解码失败」做单流限频告警，避免逐帧刷屏同时又不能静默。
+        self.telemetry = StreamTelemetry([
+            STREAM_LIDAR, STREAM_RGB, STREAM_DEPTH, STREAM_IMU, STREAM_EGO_STATE])
+        self._cmd_vel_sub: Any = None          # 存句柄：明细行报 /cmd_vel 发布者数
+        self._delivery_errors = 0              # Kafka 投递证实回调里的失败数
+        self._decode_warn_ts: Dict[str, float] = {}
+        self._limiter_dropped_prev: Dict[str, int] = {}
+        self._control_frames_prev = 0          # 下行帧窗口增量基准
+        self._detail_ts = 0.0
 
         # ── 订阅收敛与静默自检（V0.2.6 / V0.2.7）──
         self._meta_conf: Optional[Dict[str, Any]] = None   # 子进程探针 conf 快照（V0.2.11）
@@ -394,7 +417,9 @@ class SilBridgeAgent:
 
         # /cmd_vel 由 safety_guard（nav 模式）或 auto_mission cruise（mapping 模式）发布，
         # 本 Agent 是**唯一订阅者→Kafka 回传**，不参与控制决策（真 SIL 的被测系统是全栈）。
-        self.ros_node.create_subscription(
+        # V0.3.6：句柄留存，明细行报「/cmd_vel 发布者数」—— auto_mission 崩溃时
+        #   这个数直接归零，比等「仿真端 edge_control_unavailable」早整整 30s。
+        self._cmd_vel_sub = self.ros_node.create_subscription(
             Twist, cfg["cmd_vel_topic"], self.on_cmd_vel, 10)
 
         self.spin_thread = threading.Thread(target=self.ros_spin, daemon=True)
@@ -876,6 +901,105 @@ class SilBridgeAgent:
             stats["sensor_frames"], stats["control_frames"], self.limiter.dropped,
             self._discovery_round)
 
+    def _publisher_audience(self) -> str:
+        """各发布器的**下游订阅者数**（V0.3.6）——车端链路访问的直接取证。
+
+        SIL 最隐蔽的一种失败：帧都发出去了、日志一片绿，但订阅者为 0
+        （感知节点崩了 / 没起来 / 话题名对不上），表现为「/cmd_vel 正常、车不动」。
+        ``get_subscription_count`` 是 rclpy 发布器的本地计数，不需要额外节点。
+        """
+        parts = []
+        for key in (STREAM_LIDAR, STREAM_RGB, STREAM_DEPTH, STREAM_IMU,
+                    "chassis", "odom", "lio_odom"):
+            pub = self.publishers.get(key)
+            if pub is None:
+                continue
+            try:
+                count = int(pub.get_subscription_count())
+            except Exception:  # noqa: BLE001  伪造/旧版本 rclpy 无此方法
+                count = -1
+            parts.append("%s=%s" % (key, count if count >= 0 else "?"))
+        try:
+            cmd_pubs = int(self._cmd_vel_sub.get_publisher_count())
+        except Exception:  # noqa: BLE001
+            cmd_pubs = -1
+        return "%s ｜ /cmd_vel 发布者=%s" % (
+            " ".join(parts) or "-", cmd_pubs if cmd_pubs >= 0 else "?")
+
+    def _log_sil_detail(self, now: float) -> None:
+        """SIL 数据处理明细（V0.3.6）：每条上行流「收→解码→发」一层不漏。
+
+        存在的理由（2026-12-08 现场）：面板 depth 0.0Hz 时，车端日志只有
+        ``传感器={'depth': 15} 限频丢弃={}``——看不出是仿真端没发、还是发到了
+        车端解不开、还是发出去没人订。本节把这三个环节写成一组带固定前缀
+        ``SIL 数据｜`` 的多行（``hunter_sil_up.sh`` 的 ⑦ 闸门直接 grep 这个前缀）：
+
+        1. **窗口头**：订阅到的 Topic（实名/正则）、分区数、会话、被拒帧、本窗限频丢；
+        2. **逐流流水**：收 / 发 / 丢 + 实测 Hz + 窗口内最大到达间隔 + 距上次到达
+           + 进程累计；零收/零发、到达但零发布、超看门狗均当场标记；
+        3. **ROS 订阅者**：每个发布器的下游数量（0 ⇒ 没人听，帧等于发入虚空）；
+        4. **下行**：/cmd_vel → edge_control 的帧数、末值、发送/投递失败。
+
+        不做跨主机时延：信封里的 ``wall_ts_ns`` 是仿真机墙钟，与车端未做 NTP
+        对齐（实测差数小时），相减只会计出一个无意义的数；抖动改用「同主机
+        相邻帧到达间隔」，这也是能撞穿 0.5s 超时的真实量。
+        """
+        report = self.telemetry.report(now)
+        elapsed = float(report["elapsed_s"])
+        if elapsed <= 0.0:
+            return
+        stats = self.session.stats(now)
+        # 限频丢弃取窗口增量（累计值由 10s 链路行负责）
+        limiter_now = self.limiter.dropped
+        limiter_win = {}
+        for key, total in limiter_now.items():
+            delta = int(total) - int(self._limiter_dropped_prev.get(key, 0))
+            if delta > 0:
+                limiter_win[key] = delta
+        self._limiter_dropped_prev = {k: int(v) for k, v in limiter_now.items()}
+        logger.info(
+            "%s窗口 %.1fs｜订阅=%s（%s）分区=%d 会话=%s 活跃=%s 被拒帧=%d 限频丢=%s",
+            STREAM_LOG_PREFIX, elapsed, self._sensor_topic or "正则",
+            "实名" if self._sensor_topic else "正则", self._assigned_partitions,
+            stats["sim_id"] or "无", "是" if stats["active"] else "否",
+            stats["rejected_frames"], limiter_win or "{}")
+        for row in report["rows"]:
+            marks = []
+            if row["recv"] == 0 and row["recv_total"] == 0:
+                marks.append("整场未收到帧←仿真端未发/断流")
+            elif row["recv"] == 0:
+                marks.append("本窗口无帧")
+            if row["recv"] > 0 and row["pub"] == 0:
+                marks.append("到达但零发布←车端解码/尺寸失败")
+            age_ms = row["age_ms"]
+            if age_ms is not None and age_ms > stats["watchdog_ms"]:
+                marks.append("距上次到达超看门狗")
+            logger.info(
+                "%s %s 收=%d(%.1fHz) 发=%d(%.1fHz) 丢=%d 间隔≤%.0fms 距上次=%s 累计 %d/%d/%d%s",
+                STREAM_LOG_PREFIX, row["label"], row["recv"], row["hz_in"],
+                row["pub"], row["hz_out"], row["drop"], row["gap_max_ms"],
+                "-" if age_ms is None else "%.0fms" % age_ms,
+                row["recv_total"], row["pub_total"], row["drop_total"],
+                ("  ⚠ " + "；".join(marks)) if marks else "")
+        dropped_by_reason = []
+        for row in report["rows"]:
+            for reason, count in sorted(row["reasons"].items()):
+                dropped_by_reason.append("%s:%s=%d" % (row["label"], reason, count))
+        if dropped_by_reason:
+            logger.info("%s 丢弃明细（累计）%s", STREAM_LOG_PREFIX,
+                        " ｜ ".join(dropped_by_reason))
+        logger.info("%s ROS 订阅者 %s", STREAM_LOG_PREFIX, self._publisher_audience())
+        control_total = int(stats["control_frames"])
+        control_delta = control_total - self._control_frames_prev
+        self._control_frames_prev = control_total
+        with self._lock:
+            last_cmd = self._last_cmd
+        logger.info(
+            "%s 下行 %s→%s 帧=%d(%.1fHz) 末值 v=%.2f ω=%.2f 发送失败=%d 投递失败=%d",
+            STREAM_LOG_PREFIX, self.config["cmd_vel_topic"],
+            stats["control_topic"] or "-", control_delta, control_delta / elapsed,
+            last_cmd[0], last_cmd[1], self._send_errors, self._delivery_errors)
+
     def _diagnose_silence(self, now: float) -> None:
         """启动后长时间无会话的「三口径」自检（V0.2.6）。
 
@@ -960,8 +1084,11 @@ class SilBridgeAgent:
         """
         cfg = self.config
         stats_interval = float(cfg.get("stats_log_interval_s", 10.0))
+        detail_interval = float(cfg.get("stream_detail_interval_s", 10.0))
+        detail_on = bool(cfg.get("stream_detail_log", True)) and detail_interval > 0.0
         health_interval = float(cfg.get("health_interval_s", 1.0))
         last_stats = 0.0
+        last_detail = 0.0
         last_health = 0.0
         while self.running:
             now = time.time()
@@ -983,6 +1110,13 @@ class SilBridgeAgent:
             if now - last_stats >= stats_interval:
                 last_stats = now
                 self._log_link_stats(now)
+            # V0.3.6：数据处理明细与 10s 链路行同频（可单独关/调），
+            #   放在看门狗线程而不是消费线程：它要读 ROS 发布器计数，
+            #   不能被 Kafka 消费节奏拖住，也绝不能反过来堵住消费。
+            if detail_on and now - last_detail >= detail_interval:
+                last_detail = now
+                self._detail_ts = now
+                self._log_sil_detail(now)
             if self.health_producer is not None and now - last_health >= health_interval:
                 last_health = now
                 self.report_health(now)
@@ -1072,6 +1206,8 @@ class SilBridgeAgent:
         payload = envelope_payload(envelope)
         meta = envelope_meta(envelope)
         if not payload:
+            # V0.3.6：payload 空（base64 非法 / 缺字段）原本与「根本没收到帧」同形。
+            self._note_drop(stream, "payload 为空/base64 非法")
             return
         now = time.time()
         if not self.limiter.allow(stream, now):
@@ -1081,20 +1217,45 @@ class SilBridgeAgent:
         # cmd_timeout 超时停车语义生效，无需（也不得）伪造零速点云填充。
         # 断流的检测/告警/事件上报由 watchdog_loop 低频负责。
         self.session.note_sensor(stream, now)
+        # V0.3.6：准入通过 → 记一帧「到达」，与随后的「发布」凑成一条完整流水，
+        #   二者之差就是「解码失败/尺寸不符」被丢的量。
+        self.telemetry.note_recv(stream, now)
         try:
             if stream == STREAM_LIDAR:
-                self._publish_lidar(payload, meta)
+                published = self._publish_lidar(payload, meta)
             elif stream == STREAM_RGB:
-                self._publish_rgb(payload, meta)
+                published = self._publish_rgb(payload, meta)
             elif stream == STREAM_DEPTH:
-                self._publish_depth(payload, meta)
+                published = self._publish_depth(payload, meta)
             elif stream == STREAM_IMU:
-                self._publish_imu(payload, meta)
+                published = self._publish_imu(payload, meta)
             elif stream == STREAM_EGO_STATE:
-                self._publish_ego_state(payload, meta)
+                published = self._publish_ego_state(payload, meta)
+            else:
+                published = False
         except Exception as exc:  # noqa: BLE001  单流发布失败不阻断其它流
             self._publish_errors += 1
             logger.warning("SIL 发布失败（stream=%s）：%s", stream, exc)
+            return
+        if published:
+            self.telemetry.note_pub(stream)
+
+    def _note_drop(self, stream: str, reason: str, detail: str = "") -> None:
+        """一帧解码/装配失败：计入明细 + 单流限频告警（V0.3.6）。
+
+        这些帧以前都是**静默 return**：面板 depth 0.0Hz 时，车端日志既不说
+        「没收到」也不说「收到了但解不开」，现场只能在「仿真端限流」与
+        「车端解码」之间反复猜。``reason`` 用固定短名（供明细聚合计数），
+        可变细节（尺寸/字节数）走 ``detail`` 只进告警文本。
+        """
+        self.telemetry.note_drop(stream, reason)
+        interval = float(self.config.get("decode_warn_interval_s", 10.0) or 0.0)
+        now = time.time()
+        if interval > 0.0 and now - self._decode_warn_ts.get(stream, 0.0) < interval:
+            return
+        self._decode_warn_ts[stream] = now
+        logger.warning("SIL 上行帧丢弃（stream=%s）：%s%s",
+                       stream, reason, ("（%s）" % detail) if detail else "")
 
     def _header(self, frame_id: str) -> Any:
         from std_msgs.msg import Header
@@ -1103,12 +1264,15 @@ class SilBridgeAgent:
         header.frame_id = frame_id
         return header
 
-    def _publish_lidar(self, payload: bytes, meta: Dict[str, Any]) -> None:
-        """xyzI float32 → PointCloud2（Y 取反到 ROS 系）。"""
+    def _publish_lidar(self, payload: bytes, meta: Dict[str, Any]) -> bool:
+        """xyzI float32 → PointCloud2（Y 取反到 ROS 系）。返回是否已发布。"""
         point_bytes = int(meta.get("point_bytes") or LIDAR_POINT_BYTES)
         data = flip_lidar_payload(payload, point_bytes)
         if not data or len(data) % LIDAR_POINT_BYTES:
-            return
+            # 字节数不是 xyzI(16B) 的整数倍：宁可丢帧也不产出错位点云（下游会按错点聚类）。
+            self._note_drop(STREAM_LIDAR, "点云字节布局不符",
+                            "bytes=%d point_bytes=%d" % (len(payload), point_bytes))
+            return False
         count = len(data) // LIDAR_POINT_BYTES
         msg = PointCloud2()
         msg.header = self._header(self.config["lidar_frame"])
@@ -1126,23 +1290,35 @@ class SilBridgeAgent:
         msg.data = data
         msg.is_dense = True
         self.publishers[STREAM_LIDAR].publish(msg)
+        return True
 
-    def _publish_rgb(self, payload: bytes, meta: Dict[str, Any]) -> None:
-        """JPEG/PNG → rgb8 Image（编码产物解码，非裸 BGRA）。"""
+    def _publish_rgb(self, payload: bytes, meta: Dict[str, Any]) -> bool:
+        """JPEG/PNG → rgb8 Image（编码产物解码，非裸 BGRA）。返回是否已发布。"""
         decoded = decode_rgb(payload, meta)
         if decoded is None:
-            return
+            # 两种成因同形：cv2/cv2-python 未装，或上行码流损坏。vision_perception
+            # 只认 rgb8，丢帧后表现就是「彩色图像超时」。
+            self._note_drop(STREAM_RGB, "JPEG/PNG 解码失败",
+                            "bytes=%d（cv2 未安装或码流损坏）" % len(payload))
+            return False
         self.publishers[STREAM_RGB].publish(self._image_msg(decoded, self.config["camera_frame"]))
+        return True
 
-    def _publish_depth(self, payload: bytes, meta: Dict[str, Any]) -> None:
+    def _publish_depth(self, payload: bytes, meta: Dict[str, Any]) -> bool:
         """32FC1 米制深度 → Image（尺寸校验不过则丢帧，不产出错位深度）。"""
         decoded = decode_depth(payload, meta)
         if decoded is None:
-            logger.warning("SIL 深度帧尺寸不符（width=%s height=%s bytes=%d），丢弃",
-                           meta.get("width"), meta.get("height"), len(payload))
-            return
+            # 尺寸不符时仍 publish 会让感知把障碍距离算到错误像素上；但只丢不说，
+            # 面板就只剩一个 0.0Hz——故带上期望/实际尺寸点名。
+            width = int(meta.get("width") or 0)
+            height = int(meta.get("height") or 0)
+            self._note_drop(STREAM_DEPTH, "深度尺寸不符",
+                            "width=%d height=%d bytes=%d（应=%d）"
+                            % (width, height, len(payload), width * height * 4))
+            return False
         self.publishers[STREAM_DEPTH].publish(
             self._image_msg(decoded, self.config["camera_frame"]))
+        return True
 
     def _image_msg(self, decoded: Dict[str, Any], frame_id: str) -> Any:
         msg = Image()
@@ -1155,11 +1331,12 @@ class SilBridgeAgent:
         msg.data = decoded["data"]
         return msg
 
-    def _publish_imu(self, payload: bytes, meta: Dict[str, Any]) -> None:
-        """IMU JSON → Imu（加速度真向量 / 陀螺伪向量分别翻系）。"""
+    def _publish_imu(self, payload: bytes, meta: Dict[str, Any]) -> bool:
+        """IMU JSON → Imu（加速度真向量 / 陀螺伪向量分别翻系）。返回是否已发布。"""
         decoded = decode_imu(payload)
         if decoded is None:
-            return
+            self._note_drop(STREAM_IMU, "IMU JSON 解析失败", "bytes=%d" % len(payload))
+            return False
         msg = Imu()
         msg.header = self._header(self.config["imu_frame"])
         # 姿态由 ego_state 提供（IMU 流无姿态解算）；有缓存则带上，避免下游
@@ -1179,12 +1356,17 @@ class SilBridgeAgent:
         msg.angular_velocity.x, msg.angular_velocity.y = gx, gy
         msg.angular_velocity.z = gz
         self.publishers[STREAM_IMU].publish(msg)
+        return True
 
-    def _publish_ego_state(self, payload: bytes, meta: Dict[str, Any]) -> None:
+    def _publish_ego_state(self, payload: bytes, meta: Dict[str, Any]) -> bool:
         """自车真值 → ChassisState + Odometry（×2）+ odom→base_link TF。"""
         decoded = decode_ego_state(payload)
         if decoded is None:
-            return
+            # ego_state 是**必需流**：丢它 → /chassis/state 与 /Odometry 同时断 →
+            # decision_making 判 chassis_stale → ESTOP → 巡航发零速。
+            self._note_drop(STREAM_EGO_STATE, "ego_state JSON 解析失败",
+                            "bytes=%d（/chassis/state 与 /Odometry 会同时断流）" % len(payload))
+            return False
         with self._lock:
             self._last_ego = decoded
         stamp = self._stamp()
@@ -1195,6 +1377,7 @@ class SilBridgeAgent:
         # 保证 auto_mission 的航点反馈与 Nav2 定位严格同源，无 EKF 折算偏差。
         self.publishers["lio_odom"].publish(odom)
         self._publish_tf(decoded, stamp)
+        return True
 
     def _publish_chassis(self, ego: Dict[str, Any], stamp: Any) -> None:
         cfg = self.config
@@ -1316,7 +1499,10 @@ class SilBridgeAgent:
     def _on_control_delivery(self, err: Any, msg: Any) -> None:
         """投递证实回调（confluent_kafka 2.16 唯一可用入口是 produce(on_delivery=...)）。"""
         if err is not None:
+            # _send_errors = 发送侧失败总数（含 produce() 当场抛错），保持既有口径；
+            # _delivery_errors 只数本回调（Kafka 已收但 broker 拒/超时），明细行分开打。
             self._send_errors += 1
+            self._delivery_errors += 1
             logger.warning("SIL 控制帧投递失败：%s", err)
 
     # ------------------------------------------------------------------
@@ -1447,6 +1633,13 @@ class SilBridgeAgent:
                 producer.flush(3.0)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("producer flush 异常：%s", exc)
+        # V0.3.6：退出前再打一次明细 = 「整轮终判」。现场只要看最后一组
+        #   `SIL 数据｜` 行即可对账「收了多少/发出去多少/丢在哪一步/谁在订」，
+        #   不必等下一个 10s 窗口（而该窗口在 Ctrl+C 后永远不会再来）。
+        try:
+            self._log_sil_detail(time.time())
+        except Exception as exc:  # noqa: BLE001  收尾日志不得阻断关闭
+            logger.debug("SIL 明细终判异常：%s", exc)
         if self.sensor_consumer is not None:
             try:
                 self.sensor_consumer.close()

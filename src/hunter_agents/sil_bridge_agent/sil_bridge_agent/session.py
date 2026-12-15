@@ -40,6 +40,18 @@ DEFAULT_WATCHDOG_MS = 500
 #: 断流告警限频间隔（秒）：避免 500ms 一次的看门狗判定刷屏日志。
 STALE_LOG_INTERVAL_S = 5.0
 
+#: 上行流中文名（日志可读性；未知流回落原名）。顺序即明细行的打印顺序。
+STREAM_LABELS: Dict[str, str] = {
+    "lidar": "点云",
+    "rgb": "彩色图",
+    "depth": "深度图",
+    "imu": "IMU",
+    "ego_state": "自车真值",
+}
+
+#: 明细行必须携带的稳定前缀（hunter_sil_up.sh 的 ⑦ 闸门按它切块）。
+STREAM_LOG_PREFIX = "SIL 数据｜"
+
 
 class SessionState:
     """单会话状态机（线程安全：Kafka 消费线程写、ROS 定时器线程读）。
@@ -310,6 +322,115 @@ class SessionState:
             }
 
 
+class StreamTelemetry:
+    """各流「Kafka 到达 → 解码 → ROS 发布」的窗口计数（V0.3.6）。
+
+    现场盲区（2026-12-08 那几轮取证的真实卡点）：桥接此前只打
+    ``传感器={'lidar': 97, ...} 控制=N 限频丢弃={'lidar': 3}``，三条关键信息全都看不到：
+
+    1. **某条流是「没到达」还是「到了但被丢」**——``_publish_*`` 遇到解码失败
+       （深度尺寸不符 / JPEG 解不开 / JSON 非法 / 点云字节布局不符）是**静默 return**，
+       与「仿真端根本没发」在日志里完全同形。面板只见 depth 0.0Hz，无法判断该查
+       仿真端限流还是查车端解码。
+    2. **解码通过但下游没人要**——ROS 发布器的订阅者数为 0 时，帧照样 publish 成功，
+       日志一切正常，而感知拿不到（节点崩溃/未订阅/话题名写错）。
+    3. **到达间隔**——平均 Hz 掩盖抖动：5Hz 里有 1.2s 空洞照样能撞穿 0.5s 超时。
+
+    ``StreamRateLimiter`` 限的是「发不发」，本类记的是「收了多少、丢在哪一步、
+    发出去几帧、下游几个订阅者」。二者互补：前者护 CPU，后者护可观测性。
+
+    线程安全：Kafka 消费线程写、看门狗线程读并清零窗口。
+    """
+
+    def __init__(self, streams: Optional[Any] = None) -> None:
+        self._lock = threading.Lock()
+        self._known: list = []
+        for stream in (streams or ()):
+            self._remember(stream)
+        self._total: Dict[str, Dict[str, int]] = {}     # 进程累计
+        self._win: Dict[str, Dict[str, int]] = {}       # 当前窗口
+        self._reasons: Dict[str, Dict[str, int]] = {}   # 丢弃原因（累计）
+        self._last_ts: Dict[str, float] = {}
+        self._win_gap_ms: Dict[str, float] = {}
+        self._win_start = time.time()
+
+    # ── 写入 ────────────────────────────────────────────────────────────────
+
+    def note_recv(self, stream: str, now: Optional[float] = None) -> None:
+        """一帧已通过会话准入与限频（即将解码）。"""
+        now = time.time() if now is None else now
+        with self._lock:
+            self._remember(stream)
+            self._slot(self._win, stream)["recv"] += 1
+            self._slot(self._total, stream)["recv"] += 1
+            last = self._last_ts.get(stream)
+            if last is not None:
+                gap_ms = (now - last) * 1000.0
+                if gap_ms > self._win_gap_ms.get(stream, 0.0):
+                    self._win_gap_ms[stream] = gap_ms
+            self._last_ts[stream] = now
+
+    def note_pub(self, stream: str) -> None:
+        """一帧已成功 publish 到 ROS。"""
+        with self._lock:
+            self._remember(stream)
+            self._slot(self._win, stream)["pub"] += 1
+            self._slot(self._total, stream)["pub"] += 1
+
+    def note_drop(self, stream: str, reason: str) -> None:
+        """一帧解码/装配失败被丢（``reason`` 供明细行点名，按原因计数）。"""
+        with self._lock:
+            self._remember(stream)
+            self._slot(self._win, stream)["drop"] += 1
+            self._slot(self._total, stream)["drop"] += 1
+            bucket = self._reasons.setdefault(stream, {})
+            bucket[reason] = bucket.get(reason, 0) + 1
+
+    # ── 读取 ────────────────────────────────────────────────────────────────
+
+    def report(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """取当前窗口快照并**清零窗口**（累加值保留，供明细行同时给出两层口径）。"""
+        now = time.time() if now is None else now
+        with self._lock:
+            elapsed = max(1e-6, now - self._win_start)
+            rows = []
+            for stream in self._known:
+                win = self._win.get(stream) or {"recv": 0, "pub": 0, "drop": 0}
+                total = self._total.get(stream) or {"recv": 0, "pub": 0, "drop": 0}
+                last = self._last_ts.get(stream)
+                rows.append({
+                    "stream": stream,
+                    "label": STREAM_LABELS.get(stream, stream),
+                    "recv": win["recv"],
+                    "pub": win["pub"],
+                    "drop": win["drop"],
+                    "hz_in": win["recv"] / elapsed,
+                    "hz_out": win["pub"] / elapsed,
+                    "gap_max_ms": self._win_gap_ms.get(stream, 0.0),
+                    "age_ms": None if last is None else (now - last) * 1000.0,
+                    "recv_total": total["recv"],
+                    "pub_total": total["pub"],
+                    "drop_total": total["drop"],
+                    "reasons": dict(self._reasons.get(stream) or {}),
+                })
+            out = {"elapsed_s": elapsed, "rows": rows}
+            self._win = {}
+            self._win_gap_ms = {}
+            self._win_start = now
+            return out
+
+    # ── 内部 ────────────────────────────────────────────────────────────────
+
+    def _remember(self, stream: str) -> None:
+        stream = str(stream or "")
+        if stream and stream not in self._known:
+            self._known.append(stream)
+
+    @staticmethod
+    def _slot(table: Dict[str, Dict[str, int]], stream: str) -> Dict[str, int]:
+        return table.setdefault(stream, {"recv": 0, "pub": 0, "drop": 0})
+
+
 class StreamRateLimiter:
     """各流 ROS 发布限频（保护 Jetson CPU：上行 10Hz 不代表下游必须 10Hz）。
 
@@ -352,6 +473,6 @@ class StreamRateLimiter:
 
 
 __all__ = [
-    "DEFAULT_WATCHDOG_MS", "STALE_LOG_INTERVAL_S",
-    "SessionState", "StreamRateLimiter",
+    "DEFAULT_WATCHDOG_MS", "STALE_LOG_INTERVAL_S", "STREAM_LABELS", "STREAM_LOG_PREFIX",
+    "SessionState", "StreamRateLimiter", "StreamTelemetry",
 ]
