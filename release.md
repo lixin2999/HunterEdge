@@ -7604,6 +7604,252 @@ V0.3.5 的 ⑥ 只能看到 `vision_perception` 打的「深度图未就绪」�
 
 三册版本头升 **V2.62**（基线 V0.3.9）。
 
+---
+
+## V0.4.0（Date：2026-12-16）
+
+**主题：SIL/VIL 三端统一闭环（对齐 HunterCore V1.29.0 / HunterSim V3.11.0 契约）——sil_bridge 统一时钟透传（V0.2.0）+ 新增 vil_guard_agent（V0.1.0）+ safety_guard 虚拟约束仲裁（V0.1.19）+ data_agent telemetry safety 段**
+
+### 一、背景与定性
+
+- **契约先行**：HunterCore V1.29.0 contracts 新增下行虚拟约束 topic `carla.{sim_id}.vil_constraint`（schema `carla_vil_constraint.schema.json` 1.0.0，**只产生约束不产生指令**）；`carla_vil_state` 增 `safety` 段与 `calibration.calib_version`；telemetry 增可选 `safety` 段。车端本版是这条契约链路的执行端：仿真端发约束 → vil_guard 守卫 → safety_guard 唯一仲裁 → telemetry safety 段回灌平台 → vil-forwarder 透传回仿真端孪生体。
+- **SIL 时钟缺口**：旧版桥接 ROS stamp 用墙钟，与仿真端 sim_time 不同轴，评估/回放无法按仿真时间对齐。HunterSim V3.11.0 起控制帧与上行信封携带 `sim_ts/step_id`，ROS2 桥启用时发布 `/clock`；车端配套改 stamp 来源。
+- **默认双开关，存量行为零变化**：vil_guard 的输出只有在 safety_guard `enable_virtual_constraint=true` 时才被消费（默认 **false**）；仿真端下行 `VIL_CONSTRAINT_ENABLED` 也默认 false。实车安全语义不变。
+
+### 二、变更清单
+
+**A. sil_bridge_agent V0.1.38 → V0.2.0（统一时钟契约）**
+
+| 文件 | 变更 |
+| --- | --- |
+| `codec.py` | `build_control_frame` 增 `sim_ts/step_id` 字段（下行控制帧打仿真时钟标）；信封解析新增 `envelope_sim_ts/envelope_step_id` |
+| `session.py` | `SessionState.note_sensor` 记录最近 `sim_ts/step_id`；boot 解析 `run_id/calib_version/seed` 存入会话（供溯源与一致性评估） |
+| `sil_bridge_agent.py` | `_stamp()` 改取信封 `sim_ts`（逐帧刷新缓存，`use_sim_time=true` 时唯一来源），无 `sim_ts` 自动回退墙钟（旧版仿真端兼容）；boot 时三者任一非空打 `SIL 会话溯源：run_id=… calib_version=… seed=…`；控制回传帧携带 sim_ts/step_id |
+| `config/sil_bridge_params.yaml` / `launch/sil_bridge.launch.py` | 新增 `use_sim_time: true`（**V0.2.0 默认翻转**：V0.1.38 时代故意不提供该旋钮，因当时无 `/clock` 发布者；HunterSim V3.11.0 起仿真端发 `/clock` 且信封带 sim_ts，条件已成立） |
+
+**B. 新增 vil_guard_agent V0.1.0（纯 Python，性能无关）**
+
+- 消费 `carla.{sim_id}.vil_constraint`（正则 `^carla\..+\.vil_constraint$`，组名 `carla-vil-guard` + vehicle_id 后缀）；会话信令复用 SIL 上行 `edge_sensor` 的 session boot/stop 帧（只读信令不碰传感器）。
+- 准入链：**vehicle_id 匹配 + 会话 boot 绑定（sim_id_filter 可显式指定实例）+ seq 去重 latest-wins + ttl 过期自动失效**；异车/异实例/未绑定约束静默丢弃但计数。
+- 发布 `/safety/virtual_constraint`（`std_msgs/String` JSON，**reliable + KEEP_LAST(1)**，约束丢帧 = 误判解除，不得用 BEST_EFFORT）；**不新增自定义 ROS 消息**。
+- **fail-open**：ttl 过期 / 会话 stop / 进程退出 → 发布一次空约束 `{"active": false}`；断流兑底由 safety_guard `virtual_constraint_timeout`（默认 1.0s）负责。
+- 配套：`config/vil_guard_params.yaml`（不写凭据，接入包同 sil_bridge 形态）、`launch/vil_guard.launch.py`、`scripts/vil-guard.service` + `vil_guard_node` 入口；纯逻辑单测 43 条（codec/状态机/节点层）。
+
+**C. safety_guard V0.1.18 → V0.1.19（唯一仲裁点扩展）**
+
+| 项 | 内容 |
+| --- | --- |
+| 新订阅 | `/safety/virtual_constraint`（String JSON，只含约束不含指令） |
+| 新参数 | `enable_virtual_constraint=false`、`virtual_constraint_topic="/safety/virtual_constraint"`、`virtual_constraint_timeout=1.0`、`virtual_speed_limit_max=0.5`、`virtual_zone_origin_x/y=0.0`（≤0 的 timeout/limit 自动回默认并 WARN） |
+| 仲裁 | 虚拟限速与既有 `max_linear_vel` 取 min（再封顶 `virtual_speed_limit_max`）；虚拟危险区按车到区边缘距离复用 `stop_dist/slow_dist` 滞环分级 `VIRTUAL_SLOWDOWN/VIRTUAL_STOP`；优先级 **ESTOP > 碰撞闸 > 虚拟约束 > 地图围栏**（tick 顺序保证） |
+| 失效语义 | 约束超时/TTL 过期 **fail-open** 并记 WARN；`/safety/state` 新增 `VIRTUAL_SLOWDOWN/VIRTUAL_STOP` 两态 |
+| 坐标换算 | zone 为 CARLA 左手系，换算到 map 系按 Y 取反 + 站点原点偏置（孪生标定对齐，默认原点重合） |
+| 安全红线 | **虚拟输入只走既有限速/零速平滑路径，严禁直接输出急动指令** |
+| 纯逻辑拆分 | JSON 解析/新鲜度/仲裁抽至 `include/hunter_safety/virtual_constraint.hpp`（命名空间 vg），gtest `test/test_virtual_constraint.cpp` 可 host 单测；`hunter_autonomous_nav.launch.py` 同步新参数注释 |
+
+**D. data_agent telemetry safety 段（V0.4.0）**
+
+- 新订阅 `/safety/state`（safety_guard 2Hz `STATE|detail` 心跳，reliable KEEP_LAST(10)）与 `/safety/virtual_constraint`（reliable KEEP_LAST(1)），随既有 `hunter.<vehicle_id>.telemetry` 上报可选 `safety` 段 `{state, virtual_constraint_active, estop, intervention, source_timestamp}`（字段口径与 `carla_vil_state.safety` 完全一致）。
+- **未收到 `/safety/state` 时整段省略**（旧版兼容，schema `additionalProperties:false` 下不发脏值）；estop=`ESTOP_PASS` 透传态，intervention=状态非 OK 且非空。
+- 纯逻辑 header-only `include/data_agent/safety_segment.hpp`（状态名解析/active 提取/estop/intervention 判定）+ gtest `test/test_safety_segment.cpp`；供 vil-forwarder 透传回灌仿真端孪生体显示与虚实一致性评估。
+
+**E. 测试加固（本版顺手治理的存量时序脆弱）**
+
+| 问题 | 修法 |
+| --- | --- |
+| sil_bridge 与 vil_guard 两测试文件都在导入期向 `sys.modules` 注入同名假模块，pytest 合跑时后导入者覆盖先导入者，sil 用例的延迟导入（`from std_msgs.msg import Header`）解析到别家假模块整批发布失败 | 两文件各加 autouse fixture 逐用例重注本文件假依赖，合跑与单跑行为一致 |
+| 限频用例走墙钟回退，慢机上首帧处理耗时超过限频间隔 ⇒ 第二帧误放行 | 改显式传 `frame_ts`（生产路径 kafka_loop 恒传 `msg.timestamp()`，语义不变） |
+| rediscover 用例依赖真实子进程探针，慢机上超 2s 等待窗（甚至撞 6s 探针超时） | 注入代码预留的零延迟探针缝 `_meta_probe_fn`（用例验证「事件唤醒巡检」而非探针本身） |
+
+### 三、约束（**上线前务必读**）
+
+- **默认双开关**：safety_guard `enable_virtual_constraint=false`、仿真端 `VIL_CONSTRAINT_ENABLED=false`；两者都显式开启才有虚拟约束链路。实车模式未经评估严禁开启。
+- **fail-open 是设计语义不是缺陷**：约束断流/超时/TTL 过期 → 虚拟限制解除（回到既有安全闸），由 safety_guard 超时参数兑底；不要为「约束不生效」去关超时。
+- **不新增自定义 ROS 消息**：虚拟约束走 `std_msgs/String` JSON；话题名/参数名以契约与本版参数表为准。
+- **broker ACL**：vil_guard 主体需对 topic `carla.*.vil_constraint` 与 `carla.*.edge_sensor`（信令）READ/DESCRIBE，对 GROUP `carla-vil-guard-*` READ/DESCRIBE；缺权限时静默不工作（日志有 WARN）。
+- **SIL `use_sim_time` 默认翻转**：V0.2.0 起默认 true，stamp 用信封 sim_ts；配套 HunterSim V3.11.0（发 `/clock`）。对旧版仿真端（信封无 sim_ts）自动回退墙钟，不抛异常；若手动置 rclpy 全局 use_sim_time 而无 `/clock` 发布者，定时器会停摆（V0.1.38 红线仍在，本版靠信封 sim_ts 而非全局时钟参数规避）。
+- **安全红线不变**：实车模式严禁启用 SIL launch / `sil-bridge.service`；联调结束 `stop`+`disable` 并确认 `pgrep -af sil_bridge_node` 为空。
+
+### 四、验证
+
+- 本机纯逻辑单测（无需 ROS/Kafka，HunterCore venv Python）：`pytest -q src/hunter_agents/sil_bridge_agent/test src/hunter_agents/vil_guard_agent/test src/hunter_bringup/test` → **239 passed**（含 vil_guard 新增 43 条：codec/会话绑定/ttl/fail-open/节点层）。
+- `flake8 --max-line-length=120`（E/W/F 口径）sil_bridge_agent + vil_guard_agent 全包（含 tools/test）**0 告警**（顺手清掉 5 处存量风格项：meta_probe 尾 newline/续行缩进/两处空行 + tools/gen_sil_waypoints.py 未使用的 `Optional` 导入 F401）。
+- ⚠ **两个 C++ gtest 本机未编译**（Windows 无 C++ 编译器/ROS2）：`hunter_safety/test/test_virtual_constraint.cpp` 与 `data_agent/test/test_safety_segment.cpp` 需车端 `colcon build --packages-select hunter_safety data_agent && colcon test --packages-select hunter_safety data_agent` 验证（纯逻辑头文件已按 host 可测拆分）。
+
+### 五、未闭环
+
+1. **车端编译与实机验收**：safety_guard/data_agent C++ 改动需车端 colcon 重编（防 mtime 空编译陷阱：`rm -rf build/<pkg> install/<pkg>` 后重编）；虚拟约束链路 SIL 端到端（仿真端开 `VIL_CONSTRAINT_ENABLED` → vil_guard → safety_guard 开 `enable_virtual_constraint` → `/safety/state` 见 `VIRTUAL_SLOWDOWN/VIRTUAL_STOP` → telemetry safety 段回灌）待联调验收。
+2. **vil_guard 部署**：`scripts/vil-guard.service` 需按 sil-bridge 同形态安装（`daemon-reload` 后 `enable --now`）；SIL 联调时才需要，实车默认不启用。
+3. **仿真端/平台侧开关与契约**：HunterSim V3.11.0（下行约束/时钟/标定版本阻断）与 HunterCore V1.29.0（vil-forwarder 透传/suite runs）同步发布，三端版本须配套。
+
+### 六、实机部署步骤（V0.4.0 上车 runbook）
+
+> 适用：已部署 V0.3.x 的实车（Jetson `~/HunterEdge` 工作空间，`hunter-edge.service` 常驻 nav 模式）。本版实车默认双开关关闭（`enable_virtual_constraint=false`），**实车既有安全语义与参数零变化**；真正上车的只有 `hunter_safety`（safety_guard V0.1.19）与 `data_agent`（telemetry safety 段）两处 C++ 改动及 `hunter_bringup` 的 launch 新参数。纯 Python 的 `sil_bridge_agent` / `vil_guard_agent` 随仓同步但**实车不装 unit、不启动**（§三红线）；SIL/VIL 联调另按 `Deployment_Guide.md` §9.9。⚠ 本节判据未跑不得标「已验证」。
+>
+> **2026-12-16 实车实跑结论**：步骤 0/2/3/4/6 通过；步骤 7 车端项（1/2/4）通过、项 3 平台侧待验收；底盘未上电，本轮为台架静态验收，驱动级动态回归待底盘上电后补（实测值见各步骤「实测」行）。
+
+**步骤 0·上线顺序与前置核对（任一不过即停）**
+
+| # | 核对项 | 命令 / 判据 |
+|---|---|---|
+| ① | **平台先升级**：HunterCore ≥ V1.29.0（telemetry schema 已登记可选 `safety` 段） | 车端 V0.4.0 在 nav 模式下只要收到 `/safety/state` 就会在每条 `hunter.<vid>.telemetry` 附带 `safety` 段；旧版平台 schema `additionalProperties:false` 会把整条 telemetry 送 DLQ → 平台遥测断更。先升平台并确认契约已登记；首台试点确认 `hunter.<vid>.telemetry.dlq` 无新增再推全量。旧车端不带 `safety` 段在 V1.29.0 平台仍合法（可选段），平台先行无兼容风险 |
+| ② | 车辆静止、记录基线 | 车停稳；`systemctl is-active hunter-can hunter-edge` 均 active；记录 `git rev-parse --short HEAD` 与升级前 `ros2 topic echo /safety/state --once` 原值（待命未发指令时通常为 `data: CMD_TIMEOUT\|上游速度指令未到达`，有控制指令时为 `OK\|正常放行`）供回滚对账 |
+| ③ | 同步代码 | `cd ~/HunterEdge && git pull`；Windows 同步新增脚本行尾/权限自检：`head -1 src/hunter_agents/vil_guard_agent/scripts/vil_guard_node \| cat -A` 无 `^M$`；`git ls-files -s src/hunter_agents/vil_guard_agent/scripts/vil_guard_node` 应为 `100755`（否则 `chmod +x ... && git add --chmod=+x ...`） |
+| ④ | 无遗留联调进程/单元 | `pgrep -af 'sil_bridge_node\|vil_guard_node'` 应为空；`systemctl list-unit-files \| grep -E 'sil-bridge\|vil-guard'` 若有必须为 `disabled`（已安装且 enabled 的立即 `sudo systemctl disable --now`） |
+| ⑤ | 无遗留开关注入 | `grep -nE 'virtual_constraint\|HUNTER_EDGE_EXTRA_ARGS' /etc/hunter/agent_env.sh` 确认未注入 `enable_virtual_constraint:=true` 等联调参数（应为空或仅 `HUNTER_EDGE_EXTRA_ARGS=` 留空） |
+
+**步骤 1·停栈（只停 hunter-edge，hunter-can 保持）**
+
+```bash
+sudo systemctl stop hunter-edge
+systemctl is-active hunter-edge                     # 应为 inactive（TimeoutStopSec=60，等它自然退出，勿 kill -9）
+pgrep -af 'safety_guard|data_agent_node'            # 应为空
+```
+
+> `hunter-can` / `ota-agent` / `remote-agent` / `vehicle-ingest-agent` 保持常驻属预期，不用停。
+
+**步骤 2·干净重编 C++（避 mtime 空编译陷阱）**
+
+```bash
+cd ~/HunterEdge
+source /opt/ros/humble/setup.bash
+rm -rf build/hunter_safety install/hunter_safety build/data_agent install/data_agent
+colcon build --symlink-install --packages-select hunter_safety data_agent hunter_bringup
+```
+
+- 判据：`hunter_safety`/`data_agent` 编译耗时应为数十秒量级（秒级 `Finished` 即被 colcon 误跳过，检查源码 mtime 后重来）；无 `-Wall -Wextra -Wpedantic` 新告警。
+- `hunter_bringup` 必须一起重编：`hunter_autonomous_nav.launch.py` 为 `safety_guard` 新增 6 个 launch 参数（`enable_virtual_constraint` 等），漏装则实车仍跑旧参数集。
+- 纯 Python 包（`sil_bridge_agent` V0.2.0 / `vil_guard_agent` V0.1.0）实车上线**不要求编译、不装 systemd 单元**；后续要做 SIL/VIL 联调时另按 `Deployment_Guide.md` §9.9 部署。
+- **实测（2026-12-16）**：`hunter_bringup 1.10s`、`data_agent 45.1s`、`hunter_safety 56.9s`（均为真实编译耗时）；`hunter_safety` stderr 仅 GCC 10.1 aarch64 `-Wpsabi` 提示性 note（C++17 返回 `std::pair<double,double>` 参数传递与 C++14 对齐），调用方/被调方同编译器同标准，**无害可忽略**（将来可加 `-Wno-psabi` 消除，本版不改）。
+
+**步骤 3·新代码入二进制核对（防空编译假成功）**
+
+```bash
+# 注意：UTF-8 中文串不能用 strings 判（会漏），ASCII 符号名用 grep -ao 直搜原始字节
+grep -ao VIRTUAL_SLOWDOWN install/hunter_safety/lib/hunter_safety/safety_guard | head -1
+grep -ao enable_virtual_constraint install/hunter_safety/lib/hunter_safety/safety_guard | head -1
+grep -ao virtual_constraint_active install/data_agent/lib/data_agent/data_agent_node | head -1
+# 三条都应命中；任一无输出 = 二进制未更新，回到步骤 2 清目录重编
+```
+
+> **实测（2026-12-16）**：三条均命中（`VIRTUAL_SLOWDOWN` / `enable_virtual_constraint` / `virtual_constraint_active`）。
+
+**步骤 4·车端 gtest 验收（两个新增纯逻辑单测全绿才允许起栈）**
+
+```bash
+colcon test --packages-select hunter_safety data_agent \
+  --ctest-args -R 'test_virtual_constraint|test_safety_segment|test_health_ip' \
+  --event-handlers console_direct+
+colcon test-result --test-result-base build/hunter_safety --verbose
+colcon test-result --test-result-base build/data_agent --verbose
+# 判据：test_virtual_constraint、test_safety_segment 全绿；既有 test_health_ip 无回归
+```
+
+> data_agent 的 `ament_lint_auto` 存量风格测试不属本版门禁（若失败先核对是否存量项，勿因此跳过 gtest 判据）；任一 gtest 失败即停，**不得带病起栈**。
+
+> **实测（2026-12-16）**：`test_virtual_constraint` 31 用例全过、`test_health_ip` 10 用例全过、`test_safety_segment` 16 用例全过；`colcon test-result`：hunter_safety `32 tests, 0 errors, 0 failures, 0 skipped`、data_agent `28 tests, 0 errors, 0 failures, 0 skipped`。
+
+**步骤 5·参数与配置核对（实车无需新增 `/etc/hunter` 文件）**
+
+- `safety_guard` 新参数全在 `hunter_autonomous_nav.launch.py`（已随 `hunter_bringup` 落盘），实车默认值：`enable_virtual_constraint=false`、`virtual_constraint_topic=/safety/virtual_constraint`、`virtual_constraint_timeout=1.0`、`virtual_speed_limit_max=0.5`、`virtual_zone_origin_x/y=0.0`；
+- `data_agent` 参数文件无变化，`/etc/hunter/data_agent_params.yaml`（如有）保持原样即可；
+- 核对 install 侧 launch 已落新参数：`grep -n enable_virtual_constraint install/hunter_bringup/share/hunter_bringup/launch/hunter_autonomous_nav.launch.py`（应命中）。
+- **实测（2026-12-16）**：install 侧 `hunter_autonomous_nav.launch.py:294` 命中 `'enable_virtual_constraint': False`；`/etc/hunter/agent_env.sh` 无 `virtual_constraint`/`HUNTER_EDGE_EXTRA_ARGS` 注入（grep 为空）；`sil-bridge.service` 为 `disabled`、`vil-guard.service` 未安装。
+
+**步骤 6·起栈与启动判据**
+
+```bash
+sudo systemctl daemon-reload        # V0.4.0 未改 unit 文件，本行可选（曾改过 /etc/systemd/system 再执行）
+sudo systemctl start hunter-edge
+systemctl is-active hunter-edge     # 应为 active（冷启动含时钟闸门+整栈，约 1~3 分钟，TimeoutStartSec=360）
+journalctl -u hunter-edge -b --no-pager | grep -E '启动序列|虚拟约束仲裁'
+# 期望看到：V0.1.19 虚拟约束仲裁=OFF（topic=/safety/virtual_constraint，超时1.0s，限速封顶0.50m/s，
+#           zone 原点偏置 0.00/0.00，CARLA→map Y 取反；超时/TTL 过期 fail-open）
+```
+
+```bash
+source /opt/ros/humble/setup.bash && source ~/HunterEdge/install/setup.bash
+ros2 param get /safety_guard enable_virtual_constraint    # 期望 False
+ros2 param get /safety_guard virtual_constraint_timeout   # 期望 1.0
+ros2 param get /safety_guard virtual_speed_limit_max      # 期望 0.5
+ros2 param get /safety_guard virtual_zone_origin_x        # 期望 0.0
+ros2 param get /safety_guard virtual_zone_origin_y        # 期望 0.0
+```
+
+> **实测（2026-12-16）**：`systemctl is-active hunter-edge` = `active`；启动日志 `V0.1.19 虚拟约束仲裁=OFF（topic=/safety/virtual_constraint，超时1.0s，限速封顶0.50m/s，zone 原点偏置 0.00/0.00，CARLA→map Y 取反；超时/TTL 过期 fail-open）`；5 项参数实测 `False / 1.0 / 0.5 / 0.0 / 0.0` 与期望一致。
+
+**步骤 7·实车验收（安全链 + 遥测 + 回归）**
+
+1. `/safety/state` 心跳正常（1.8~2.0Hz、无虚拟态）：
+
+```bash
+ros2 topic hz /safety/state                        # 期望 1.8~2.0 Hz（0.5s 发布门限 + tick 量化，实测 1.83Hz）
+ros2 topic echo /safety/state --once               # 待命无上游指令：CMD_TIMEOUT|上游速度指令未到达（正常）；有控制指令：OK|正常放行
+journalctl -u hunter-edge -b --no-pager | grep -E '\[虚拟约束\]|VIRTUAL_'   # 除启动横幅 OFF 外应无输出
+```
+
+   - **实测（2026-12-16）**：`/safety/state` 1.83Hz（间隔 0.50~0.55s，因发布门限 `>=0.5s` 叠加 tick 量化所致，非降频异常）；实车待命态输出 `CMD_TIMEOUT|上游速度指令未到达`——`cmd_received_==false` 时的初始/待命态（`safety_guard.cpp` 初值 `state_=CMD_TIMEOUT`，无上游指令时兜底零速），**不含任何 `VIRTUAL_*` 状态**，符合默认双关验收目的；journal 该 grep 无输出（仅启动横幅一次 `OFF`）。
+
+2. 虚拟约束链路确实未介入（默认关）：
+
+```bash
+ros2 topic info /safety/virtual_constraint -v      # Publisher count: 0（有发布者 ⇒ 有 vil_guard/伪造发布者残留，立即清理）
+ros2 node info /safety_guard | grep -i virtual     # 有 /safety/virtual_constraint 订阅属正常（开关 OFF 时不参与仲裁）
+```
+
+   - **实测（2026-12-16）**：`Publisher count: 0`、`Subscription count: 2`（safety_guard 与 data_agent 各一，均 `RELIABLE KEEP_LAST(1)`）；`ros2 node info /safety_guard | grep -i virtual` 仅见订阅 `/safety/virtual_constraint`；`pgrep -af 'sil_bridge_node|vil_guard_node'` 为空。
+
+3. `data_agent` 遥测 `safety` 段（平台侧验收，**⏳ 待验收**）：车端 `/safety/state` 有帧后，从平台侧抓取一帧 `hunter.<vehicle_id>.telemetry`，携带的 `safety` 段应随 `/safety/state` 当前状态变化：
+
+```text
+待命态（无上游速度指令）: "safety":{"state":"CMD_TIMEOUT","virtual_constraint_active":false,"estop":false,"intervention":true,"source_timestamp":<epoch秒,3位小数>}
+有控制指令正常放行时:     "safety":{"state":"OK","virtual_constraint_active":false,"estop":false,"intervention":false,"source_timestamp":<epoch秒,3位小数>}
+```
+
+   - 字段口径：`state` 取 `/safety/state` 首个 `|` 前的状态名；`estop` 仅 `ESTOP_PASS` 为 true；`intervention` 状态非 `OK` 且非空为 true；实车默认无约束发布者时 `virtual_constraint_active=false`；⚠ 待命态 `CMD_TIMEOUT` 对应 `intervention=true`（契约定义「状态非 OK 且非空」），属正常语义非异常；
+   - 平台侧判据：`hunter.<vid>.telemetry` 正常刷新；`hunter.<vid>.telemetry.dlq` 无 `schema_invalid` 新增；若出现 DLQ → 平台未到 V1.29.0+，回步骤 0①（2026-12-16 车端已就绪，**本条待平台侧验收回填**）。
+
+4. 实车回归与既有行为零变化：
+
+```bash
+hunter-kafka-check                                  # 退出码 0
+bash src/hunter_bringup/scripts/hunter_status.sh    # 关键节点/话题/资源段正常
+```
+
+   - **实测（2026-12-16）**：`hunter-kafka-check` 全绿「警告 0 项」、退出码 0（8/8 Topic 齐备、端到端投递收到 broker ack）；`hunter_status.sh` 中 `hunter_ros2` `[FAIL]`、`/health` `[WARN]`、`thermal_zone2` 读失败致算术报错、`/imu/data` 2s 抽样无输出、未装 `sqlite3` 均为**存量脚本/环境项，非 V0.4.0 回归、不阻塞本版**（实际节点 `/hunter`、实际话题 `/system/health`；`/imu/data` 可另跑 `ros2 topic hz /imu/data` 确认真实频率；未装 `sqlite3` 仅影响缓存深度自证；另行开条目处理，本版不改脚本）；底盘未上电（`3s 内未见底盘反馈帧`），本轮为台架静态验收。
+   - 按 `Deployment_Guide.md` §6.1 开机自检关键项复核（传感器/TF/定位；`/scan`≈10Hz；静止待命时 `/safety/state` 为 `CMD_TIMEOUT` 属正常，有控制指令时不应停留在 `SCAN_TIMEOUT`/`CMD_TIMEOUT`；静止时不出现 `MAP_EDGE_STOP`，除非车在图外）；实车默认双关下碰撞闸/遥控桥/地图围栏行为应与升级前一致。
+   - **待补（底盘上电后）**：给车辆有效控制指令（遥控或导航 goal），确认 `/safety/state` 由 `CMD_TIMEOUT|上游速度指令未到达` 转为 `OK|正常放行`（或现场既有非虚拟状态），平台 telemetry `safety.state` 跟随变化、`intervention` 由 true 变 false，全程无 `VIRTUAL_*`。
+
+**步骤 8·联调开关（仅 SIL/VIL 联调，实车严禁）**
+
+- 实车严禁启用 `sil-bridge.service` / `vil-guard.service` / `enable_virtual_constraint=true`；SIL 脚本 `hunter_sil_up.sh` 与 VIL 链路只在联调环境按 `Deployment_Guide.md` §9.4/§9.9 使用，联调结束按 §9.8 停用并确认 `pgrep -af 'sil_bridge_node|vil_guard_node'` 为空。
+- `enable_virtual_constraint` 只在节点启动读取（launch 参数），运行期 `ros2 param set` 不生效；确需联调开启按 §9.9 改 launch 后重编 `hunter_bringup` 并重启。
+
+**步骤 9·回滚**
+
+```bash
+sudo systemctl stop hunter-edge
+cd ~/HunterEdge && git log --oneline -3
+# 回退到步骤 0② 记录的基线 commit（或 git revert 本次 V0.4.0 提交，保留历史）
+git checkout <基线 commit>
+rm -rf build/hunter_safety install/hunter_safety build/data_agent install/data_agent
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-select hunter_safety data_agent hunter_bringup
+sudo systemctl start hunter-edge
+```
+
+- 回滚后按步骤 6/7 复验：`/safety/state` 恢复旧版行为（待命 `CMD_TIMEOUT` / 有控制指令 `OK|…`，无 `VIRTUAL_*`）；telemetry 不含 `safety` 段属旧版正常语义；无 DLQ 新增。
+- 平台侧已升 HunterCore V1.29.0+ 后，旧车端不带 `safety` 段仍为合法报文（可选段），**无需回滚平台**。
+
+### 七、文档同步
+
+三册版本头升 **V2.63**（基线 V0.4.0）：
+
+- `README.md`：版本头；模块表增 vil_guard_agent；§15 补 SIL 统一时钟（use_sim_time）与虚拟约束链路说明。
+- `User_Manual.md`：版本头；新增虚拟约束开关/fail-open 语义/use_sim_time 配套与排障条目。
+- `Deployment_Guide.md`：版本头与变化块；vil_guard 部署步骤、safety_guard 新参数表、C++ 重编与 gtest 验收口径。
+
+
 
 
 

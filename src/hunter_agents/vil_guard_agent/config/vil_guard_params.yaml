@@ -1,0 +1,36 @@
+# vil_guard_params.yaml — VIL 下行虚拟约束守卫参数（HunterEdge V0.4.0 / HunterSim V3.11.0）
+#
+# ⚠ 安全约定：本文件**不写任何凭据**。Broker / SCRAM 口令 / mTLS 证书路径统一来自
+#   /etc/hunter/kafka/kafka.properties（与 sil_bridge_agent 同形态）。
+#
+# 数据链路（契约 carla_vil_constraint.schema.json 1.0.0）：
+#   HunterSim vil-mapper → Kafka carla.{sim_id}.vil_constraint（10Hz latest-wins）
+#     → 本 Agent（vehicle_id + 会话绑定 + seq 去重 + ttl fail-open）
+#     → /safety/virtual_constraint（std_msgs/String JSON）
+#     → safety_guard 统一仲裁（enable_virtual_constraint 开关在 safety_guard 侧）
+#
+# ⚠ 本 Agent 只产生「约束」不产生指令；safety_guard 未开启虚拟约束参数时，
+#   本 Agent 的输出不被消费，实车安全语义不变（默认关闭，见 safety_guard 参数）。
+vil_guard_agent:
+  ros__parameters:
+    vehicle_id: "HUNTER-001"                          # 非本车约束丢弃（多车隔离）
+    kafka_properties: "/etc/hunter/kafka/kafka.properties"
+    kafka_bundle_dir: "/etc/hunter/kafka"
+
+    # ── 会话绑定 ──
+    # 会话信令复用 SIL 上行 edge_sensor 的 session boot/stop 帧（只读信令不碰传感器）。
+    # sim_id_filter 非空 = 只接受该仿真实例（多实例共用 broker 的隔离手段）；
+    # 留空 = 接受首个 boot 帧并绑定其 sim_id。
+    sim_id_filter: ""
+    consumer_group: "carla-vil-guard"                 # 契约登记组名 + vehicle_id 后缀
+    constraint_topic_regex: "^carla\\..+\\.vil_constraint$"
+    session_topic_regex: "^carla\\..+\\.edge_sensor$"
+
+    # ── 输出与看门狗 ──
+    virtual_constraint_topic: "/safety/virtual_constraint"
+    # ttl 判定频率（Hz）：约束 10Hz 下发，10Hz 判定足够及时；
+    # ttl 过期/会话 stop/进程退出 → 发布一次空约束 {"active": false}（fail-open）。
+    # 断流兜底由 safety_guard 的 virtual_constraint_timeout（默认 1.0s）负责。
+    publish_hz: 10.0
+    stats_log_interval_s: 10.0
+    invalid_warn_interval_s: 10.0

@@ -25,6 +25,8 @@ import threading
 import time
 import types
 
+import pytest
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 SIM = "SIM-001"
@@ -202,6 +204,14 @@ class _Stamp:
 
 
 CLOCK_STAMP = _Stamp()
+
+
+class FakeTime:
+    """builtin_interfaces/msg/Time 假类：记录 sec/nanosec 供断言。"""
+
+    def __init__(self, sec=0, nanosec=0):
+        self.sec = sec
+        self.nanosec = nanosec
 
 
 class FakeClock:
@@ -390,6 +400,8 @@ def _install_fakes() -> None:
     mod("hunter_msgs.msg", ChassisState=FakeChassisState)
     pkg("std_msgs")
     mod("std_msgs.msg", Header=_Header)
+    pkg("builtin_interfaces")
+    mod("builtin_interfaces.msg", Time=FakeTime)
     mod("tf2_ros", TransformBroadcaster=FakeTF)
     ck = mod("confluent_kafka", Consumer=FakeConsumer, Producer=FakeProducer)
     ck.__path__ = []                       # 让 confluent_kafka.admin 可被导入
@@ -412,6 +424,20 @@ def _install_fakes() -> None:
 _install_fakes()
 
 from sil_bridge_agent import sil_bridge_agent as mod          # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _sil_fakes_per_test():
+    """V0.4.0：逐用例重注本文件的假依赖。
+
+    pytest 收集期会先导入所有测试文件：vil_guard 的 test_vil_node 同样在导入期
+    注入同名假模块（std_msgs.msg 只有 String 没有 Header 等），后导入者覆盖
+    sys.modules，导致本文件用例的**延迟导入**（如 _publish_lidar 里的
+    ``from std_msgs.msg import Header``）解析到别家假模块而整批发布失败。
+    每个用例开跑前重注一次，保证合跑与单跑行为一致。
+    """
+    _install_fakes()
+    yield
 
 
 # ---------------------------------------------------------------------------
@@ -751,13 +777,48 @@ def test_chassis_steering_low_speed_floor() -> None:
     assert abs(msg.steering_angle - math.atan(0.46 * 0.8 / 0.5)) < 1e-12
 
 
-def test_stamp_uses_wall_clock_not_sim_ts() -> None:
-    """CARLA 仿真秒不是 epoch，当 stamp 会被 TF/消息滤波器判远古全丢。"""
-    agent = _agent()
+def test_stamp_wall_clock_fallback_when_sim_time_disabled() -> None:
+    """混合时钟域（use_sim_time=False）必须回退墙钟。
+
+    CARLA 经过秒不是 epoch，当 stamp 会被 TF/消息滤波器判远古全丢（V0.1.x 历史教训）。
+    """
+    agent = _agent(use_sim_time=False)
     _boot(agent)
-    _feed(agent, "ego_state", _ego_payload(), )
+    _feed(agent, "ego_state", _ego_payload())
     assert agent.publishers["odom"].published[0].header.stamp is CLOCK_STAMP
     assert agent.publishers["chassis"].published[0].header.stamp is CLOCK_STAMP
+
+
+def test_stamp_uses_envelope_sim_ts_by_default() -> None:
+    """V0.2.0 统一时钟契约：默认 use_sim_time=True，stamp 用信封 sim_ts。"""
+    agent = _agent()
+    _boot(agent)
+    _feed(agent, "ego_state", _ego_payload())
+    odom_stamp = agent.publishers["odom"].published[0].header.stamp
+    chassis_stamp = agent.publishers["chassis"].published[0].header.stamp
+    assert (odom_stamp.sec, odom_stamp.nanosec) == (12, 500000000)
+    assert (chassis_stamp.sec, chassis_stamp.nanosec) == (12, 500000000)
+
+
+def test_stamp_sim_ts_nanosec_rounding_carry() -> None:
+    """浮点舍入使 nanosec 达到 1e9 时必须进位到秒，不得越界。"""
+    agent = _agent()
+    _boot(agent)
+    agent.on_message(_env("ego_state", _ego_payload(), sim_ts=3.9999999999), TOPIC)
+    stamp = agent.publishers["odom"].published[0].header.stamp
+    assert stamp.sec == 4 and stamp.nanosec == 0
+
+
+def test_stamp_falls_back_to_wall_clock_without_sim_ts() -> None:
+    """旧版仿真端信封无 sim_ts → 自动回退墙钟，不得抛异常。"""
+    agent = _agent()
+    _boot(agent)
+    raw = json.dumps({"stream": "ego_state", "wall_ts_ns": 1760313600000000000,
+                      "seq": 2, "meta": {},
+                      "payload_b64": base64.b64encode(_ego_payload()).decode("ascii")
+                      }).encode("utf-8")
+    agent.on_message(raw, TOPIC)
+    assert agent.publishers["odom"].published[0].header.stamp is CLOCK_STAMP
 
 
 def test_publish_error_isolated_per_stream() -> None:
@@ -778,9 +839,13 @@ def test_publish_error_isolated_per_stream() -> None:
 def test_rate_limit_drops_excess_frames() -> None:
     agent = _agent(lidar_fps=10.0)
     _boot(agent)
-    raw = _lidar_payload([(1.0, 2.0, 3.0, 4.0)])
+    raw = _env("lidar", _lidar_payload([(1.0, 2.0, 3.0, 4.0)]), {"point_bytes": 16})
+    # V0.4.0：显式传同一帧时间戳（生产路径 kafka_loop 恒传 msg.timestamp()）。
+    # 旧写法走墙钟回退：慢机上首帧处理耗时可能超过 100ms 限频间隔，第二帧被
+    # 误放行 ⇒ 用例随机器负载偶发失败。限频语义断言不变。
+    base = time.time()
     for _ in range(5):
-        _feed(agent, "lidar", raw, {"point_bytes": 16})
+        agent.on_message(raw, TOPIC, frame_ts=base)
     assert len(agent.publishers["lidar"].published) == 1
     assert agent.limiter.dropped.get("lidar") == 4
 
@@ -801,13 +866,16 @@ def test_rate_limited_frame_still_refreshes_sensor_timestamp() -> None:
     """V0.3.7：被限频丢的帧同样证明链路在来数据，note_sensor 必须在限频之前。"""
     agent = _agent(lidar_fps=5.0)                    # 200ms 间隔，余量充足
     _boot(agent)
-    raw = _lidar_payload([(1.0, 2.0, 3.0, 4.0)])
-    _feed(agent, "lidar", raw, {"point_bytes": 16})
+    raw = _env("lidar", _lidar_payload([(1.0, 2.0, 3.0, 4.0)]), {"point_bytes": 16})
+    # V0.4.0：限频判定显式用帧时间戳（间隔 50ms < 200ms 必丢），不再依赖
+    # 「首帧处理 + sleep 一定 < 200ms」的墙钟假设（慢机偶发放行第二帧）。
+    base = time.time()
+    agent.on_message(raw, TOPIC, frame_ts=base)
     assert len(agent.publishers["lidar"].published) == 1
     t0 = agent.session._last_sensor_ts
     assert t0 is not None
     time.sleep(0.05)
-    _feed(agent, "lidar", raw, {"point_bytes": 16})  # 50ms < 200ms → 被限频丢
+    agent.on_message(raw, TOPIC, frame_ts=base + 0.05)  # 50ms < 200ms → 被限频丢
     assert len(agent.publishers["lidar"].published) == 1
     assert agent.limiter.dropped.get("lidar") == 1
     assert agent.session._last_sensor_ts > t0
@@ -1481,6 +1549,10 @@ def test_stop_frame_wakes_discovery_and_explains_wait(caplog) -> None:
 def test_rediscover_event_triggers_immediate_patrol() -> None:
     """stop/断流 set 事件后，30s 周期的巡检必须立刻跑一拍（不等满 interval）。"""
     agent = _agent(topic_discovery_interval_s=30.0)
+    # V0.4.0：注入零延迟探针（代码预留的单测缝）。本用例验证「事件唤醒巡检」，
+    # 不验证子进程探针本身；真实探针要 spawn 子进程，慢机上超过 2s 等待窗
+    # （甚至撞 6s 探针超时）⇒ 用例随机器负载偶发失败。
+    agent._meta_probe_fn = lambda conf, timeout: [TOPIC]
     assert agent.init_kafka() is True
     before = agent._discovery_round
     agent._request_rediscover("test")               # 模拟 stop 帧 / 断流
@@ -1976,7 +2048,6 @@ def test_standby_heartbeat_and_health_fields(caplog) -> None:
     link = payload["system"]["sil_link"]
     assert link["standby"] is False and link["active"] is True
     assert link["arm_target_sim"] == SIM
-
 
 
 def main() -> int:

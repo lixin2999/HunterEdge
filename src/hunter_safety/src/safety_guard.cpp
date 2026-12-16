@@ -1,5 +1,5 @@
 // Copyright 2026 HUNTER Development Team
-// safety_guard — 碰撞防护与运动学安全约束节点（V0.0.98）
+// safety_guard — 碰撞防护与运动学安全约束节点（V0.1.19）
 //
 // 定位：串联在 velocity_smoother 与底盘（hunter_base 订阅 /cmd_vel）之间的
 // 【最后一道物理安全闸】，独立于感知融合链（直接消费 /scan），与决策层
@@ -38,6 +38,15 @@
 //      /map 与重定位位姿，监护自动静默不介入（建图巡航安全由 cruise_* 与人工保障）。
 //      规划层（Nav2 track_unknown_space + allow_unknown=false）与任务层
 //      （auto_mission 航点校验）为前两道防线，本监护为行驶中最后一道。
+//  10. VIL 虚拟约束仲裁（V0.1.19）：订阅 /safety/virtual_constraint（String JSON，
+//      vil_guard_agent 自仿真下行 carla.{sim_id}.vil_constraint 转发，只含约束
+//      不含指令）。enable_virtual_constraint=true 时作为唯一仲裁点并入本闸：
+//      虚拟限速与既有 max_linear_vel 取 min；虚拟危险区按车到区边缘距离复用
+//      stop_dist/slow_dist 滞环分级 VIRTUAL_SLOWDOWN/VIRTUAL_STOP；优先级
+//      ESTOP > 碰撞闸 > 虚拟约束 > 地图围栏（tick 顺序保证）；约束超时/TTL
+//      过期 fail-open 并记 WARN。虚拟输入只走既有限速/零速路径，严禁直接
+//      输出急动指令。纯逻辑（JSON 解析/新鲜度/仲裁）抽至
+//      include/hunter_safety/virtual_constraint.hpp，gtest 可 host 单测。
 //
 // 仅在导航模式（hunter_autonomous_nav mode:=nav）启动：mapping 模式下
 // auto_mission cruise 直接发布 /cmd_vel（自带低速与急停逻辑），本节点若
@@ -60,6 +69,7 @@
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "hunter_msgs/msg/chassis_command.hpp"
+#include "hunter_safety/virtual_constraint.hpp"
 #include "nav2_msgs/action/navigate_to_pose.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/odometry.hpp"
@@ -172,6 +182,17 @@ public:
     //   容忍该抖动，又仍 < 会话结束补发刹停帧后的让出时延，不影响交还驾驶权语义。
     declare_parameter<double>("remote_timeout", 2.0);
     declare_parameter<double>("remote_max_linear_vel", 2.0);  // 遥控纵向硬限（文档 13.4）
+    // V0.1.19 VIL 虚拟约束仲裁（默认关，实车安全语义不变；平台显式开启才介入）：
+    //   /safety/virtual_constraint 由 vil_guard_agent 发布（String JSON，只含约束）。
+    //   超时/TTL 过期 fail-open；虚拟限速封顶 virtual_speed_limit_max，危险区
+    //   分级复用 stop_dist/slow_dist 与释放滞环。zone 为 CARLA 左手系，换算到
+    //   map 系按 Y 取反 + 站点原点偏置（孪生标定对齐，默认原点重合）。
+    declare_parameter<bool>("enable_virtual_constraint", false);
+    declare_parameter<std::string>("virtual_constraint_topic", "/safety/virtual_constraint");
+    declare_parameter<double>("virtual_constraint_timeout", 1.0);
+    declare_parameter<double>("virtual_speed_limit_max", 0.5);
+    declare_parameter<double>("virtual_zone_origin_x", 0.0);
+    declare_parameter<double>("virtual_zone_origin_y", 0.0);
 
     wheelbase_ = get_parameter("wheelbase").as_double();
     min_turn_radius_ = get_parameter("min_turn_radius").as_double();
@@ -216,6 +237,12 @@ public:
     remote_topic_ = get_parameter("remote_topic").as_string();
     remote_timeout_ = get_parameter("remote_timeout").as_double();
     remote_max_linear_vel_ = get_parameter("remote_max_linear_vel").as_double();
+    enable_virtual_constraint_ = get_parameter("enable_virtual_constraint").as_bool();
+    virtual_constraint_topic_ = get_parameter("virtual_constraint_topic").as_string();
+    virtual_constraint_timeout_ = get_parameter("virtual_constraint_timeout").as_double();
+    virtual_speed_limit_max_ = get_parameter("virtual_speed_limit_max").as_double();
+    virtual_zone_origin_x_ = get_parameter("virtual_zone_origin_x").as_double();
+    virtual_zone_origin_y_ = get_parameter("virtual_zone_origin_y").as_double();
 
     if (min_turn_radius_ <= wheelbase_ * 0.2) {
       RCLCPP_WARN(get_logger(),
@@ -278,6 +305,15 @@ public:
         "map_edge_stop_dist ≥ map_edge_slow_dist，修正 map_edge_slow_dist=stop+0.5");
       map_edge_slow_dist_ = map_edge_stop_dist_ + 0.5;
     }
+    // V0.1.19 虚拟约束参数合法性校验
+    if (virtual_constraint_timeout_ <= 0.0) {
+      RCLCPP_WARN(get_logger(), "virtual_constraint_timeout ≤ 0，按 1.0s 处理");
+      virtual_constraint_timeout_ = 1.0;
+    }
+    if (virtual_speed_limit_max_ <= 0.0) {
+      RCLCPP_WARN(get_logger(), "virtual_speed_limit_max ≤ 0，按 0.5m/s 处理");
+      virtual_speed_limit_max_ = 0.5;
+    }
 
     // ---- 订阅 ----
     // 上游速度指令（velocity_smoother 输出，launch 重映射 cmd_vel_smoothed→cmd_vel_pre_safety）
@@ -299,6 +335,26 @@ public:
         remote_cmd_ = *msg;
         remote_stamp_ = now();
         remote_received_ = true;
+      });
+
+    // V0.1.19 VIL 虚拟约束输入（vil_guard_agent 发布，reliable KEEP_LAST(1) 对齐）。
+    //   回调内解析：非法帧按 fail-open 置空约束（不沿用旧约束，防坏帧续命），
+    //   限频 WARN；新鲜度/TTL 由 tick 判定。
+    virtual_sub_ = create_subscription<std_msgs::msg::String>(
+      virtual_constraint_topic_, rclcpp::QoS(1).reliable(),
+      [this](const std_msgs::msg::String::SharedPtr msg) {
+        virtual_guard::VirtualConstraint parsed;
+        const bool ok = virtual_guard::parseVirtualConstraint(msg->data, parsed);
+        {
+          std::lock_guard<std::mutex> lk(data_mutex_);
+          virtual_constraint_ = ok ? parsed : virtual_guard::VirtualConstraint{};
+          virtual_stamp_ = now();
+          virtual_received_ = true;
+        }
+        if (!ok) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "[虚拟约束] 收到非法帧（JSON/契约校验失败），按 fail-open 置空约束");
+        }
       });
 
     // /scan：唯一防撞数据源（pointcloud_to_laserscan 直出，10Hz、min_height
@@ -412,13 +468,20 @@ public:
       test_max_linear_vel_, test_stop_dist_, test_slow_dist_,
       stall_timeout_, plan_fail_timeout_,
       enable_map_fence_ ? "ON" : "OFF", map_edge_stop_dist_, map_edge_slow_dist_);
+
+    RCLCPP_INFO(get_logger(),
+      "V0.1.19 虚拟约束仲裁=%s（topic=%s，超时%.1fs，限速封顶%.2fm/s，"
+      "zone 原点偏置 %.2f/%.2f，CARLA→map Y 取反；超时/TTL 过期 fail-open）",
+      enable_virtual_constraint_ ? "ON" : "OFF", virtual_constraint_topic_.c_str(),
+      virtual_constraint_timeout_, virtual_speed_limit_max_,
+      virtual_zone_origin_x_, virtual_zone_origin_y_);
   }
 
 private:
   enum class State
   {
     OK, SLOWDOWN, COLLISION_STOP, SCAN_TIMEOUT, CMD_TIMEOUT, ESTOP, TEST_ABORTED,
-    MAP_EDGE_SLOWDOWN, MAP_EDGE_STOP
+    MAP_EDGE_SLOWDOWN, MAP_EDGE_STOP, VIRTUAL_SLOWDOWN, VIRTUAL_STOP
   };
 
   static const char * stateName(State s)
@@ -433,6 +496,8 @@ private:
       case State::TEST_ABORTED: return "TEST_ABORTED";
       case State::MAP_EDGE_SLOWDOWN: return "MAP_EDGE_SLOWDOWN";
       case State::MAP_EDGE_STOP: return "MAP_EDGE_STOP";
+      case State::VIRTUAL_SLOWDOWN: return "VIRTUAL_SLOWDOWN";
+      case State::VIRTUAL_STOP: return "VIRTUAL_STOP";
     }
     return "UNKNOWN";
   }
@@ -923,6 +988,58 @@ private:
         std::to_string(v_allow).substr(0, 5) + "m/s" + held + test_tag;
     }
 
+    // 5.2 V0.1.19 VIL 虚拟约束仲裁（唯一仲裁点）。优先级 ESTOP > 碰撞闸 >
+    //     虚拟约束 > 地图围栏由 tick 顺序保证：ESTOP/碰撞急停已提前 return，
+    //     本步在地图围栏（5.5）之前。虚拟输入只产生限速/零速裁决并入
+    //     v_allow，绝不直接输出指令；超时/TTL 过期 → fail-open 不介入并记
+    //     WARN（vil_guard 断流时也会发 {"active":false} 空约束兜底）。
+    if (enable_virtual_constraint_ && virtual_received_) {
+      virtual_guard::VirtualConstraint vc;
+      double age_s = 0.0;
+      bool pose_valid = false;
+      double pose_x = 0.0, pose_y = 0.0;
+      {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        vc = virtual_constraint_;
+        age_s = (now_t - virtual_stamp_).seconds();
+        // 危险区评估复用边界监护的定位有效性判据（未到达/非有限/大协方差）
+        pose_valid = fence_pose_received_ &&
+          std::isfinite(fence_pose_x_) && std::isfinite(fence_pose_y_) &&
+          fence_pose_cov_ < loc_cov_invalid_;
+        pose_x = fence_pose_x_;
+        pose_y = fence_pose_y_;
+      }
+      if (vc.active) {
+        if (!virtual_guard::constraintFresh(age_s, virtual_constraint_timeout_, vc.ttl_ms)) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000,
+            "[虚拟约束] 超时（龄期 %.2fs > 超时 %.1fs 或 TTL %.0fms），fail-open 不介入",
+            age_s, virtual_constraint_timeout_, vc.ttl_ms);
+        } else {
+          virtual_guard::ArbitrationConfig cfg;
+          cfg.speed_limit_max = virtual_speed_limit_max_;
+          cfg.stop_dist = stop_d;
+          cfg.slow_dist = slow_d;
+          cfg.stop_hysteresis = stop_release_hysteresis_;
+          cfg.slow_hysteresis = slow_release_hysteresis_;
+          const auto zc = virtual_guard::carlaZoneToMap(
+            vc.zone_x, vc.zone_y, virtual_zone_origin_x_, virtual_zone_origin_y_);
+          const auto arb = virtual_guard::arbitrateVirtual(
+            vc, cfg, v_lim, pose_valid, pose_x, pose_y, zc.first, zc.second,
+            state_ == State::VIRTUAL_STOP, state_ == State::VIRTUAL_SLOWDOWN);
+          if (arb.verdict == virtual_guard::Verdict::STOP) {
+            publishCmd(0.0, 0.0);
+            transition(State::VIRTUAL_STOP, arb.detail + test_tag);
+            return;
+          }
+          if (arb.verdict == virtual_guard::Verdict::SLOWDOWN && arb.v_cap < v_allow) {
+            v_allow = arb.v_cap;
+            next = State::VIRTUAL_SLOWDOWN;
+            detail = arb.detail + test_tag;
+          }
+        }
+      }
+    }
+
     // 5.5 V0.0.87 地图边界监护：行驶范围不得超出已采集（已建图）地图区域。
     // 与碰撞闸同构分级——减速区线性限速、停车区零速；测试模式越界升级为
     // 中止锁存（越界即异常，人工确认后重开）。距离场/位姿未就绪（建图模式、
@@ -1261,6 +1378,13 @@ private:
   std::string remote_topic_{"/remote/command"};
   double remote_timeout_{2.0};   // V0.1.28：0.5 → 2.0，与 remote_agent cmd_timeout 对齐
   double remote_max_linear_vel_{2.0};
+  // V0.1.19 VIL 虚拟约束仲裁参数（默认关，实车安全语义不变）
+  bool enable_virtual_constraint_{false};
+  std::string virtual_constraint_topic_{"/safety/virtual_constraint"};
+  double virtual_constraint_timeout_{1.0};
+  double virtual_speed_limit_max_{0.5};
+  double virtual_zone_origin_x_{0.0};   // CARLA→map 站点原点偏置（孪生标定对齐）
+  double virtual_zone_origin_y_{0.0};
   // 距离场与位姿缓存（data_mutex_ 保护；fence_dist_ 下标 = cy*w+cx）
   bool fence_ready_{false};
   bool fence_pose_received_{false};
@@ -1295,6 +1419,10 @@ private:
   bool remote_received_{false};
   hunter_msgs::msg::ChassisCommand remote_cmd_;
   rclcpp::Time remote_stamp_{0, 0, RCL_ROS_TIME};
+  // V0.1.19 虚拟约束输入（data_mutex_ 保护；回调解析写、tick 读）
+  bool virtual_received_{false};
+  virtual_guard::VirtualConstraint virtual_constraint_;
+  rclcpp::Time virtual_stamp_{0, 0, RCL_ROS_TIME};
   bool scan_received_{false};
   sensor_msgs::msg::LaserScan last_scan_;
   rclcpp::Time last_scan_time_{0, 0, RCL_ROS_TIME};
@@ -1304,6 +1432,7 @@ private:
   // ROS 接口
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_in_sub_;
   rclcpp::Subscription<hunter_msgs::msg::ChassisCommand>::SharedPtr remote_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr virtual_sub_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr estop_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;

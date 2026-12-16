@@ -287,6 +287,15 @@ def _nav2_params_with_bt(context, *args, **kwargs):
             #   （表现为「有时遥控指令车不动」）。显式落值，避免单独调试/生产参数漂移。
             'enable_remote_bridge': True,
             'remote_timeout': 2.0,
+            # V0.1.19 VIL 虚拟约束仲裁（默认关，实车安全语义不变）：平台显式开启后
+            #   /safety/virtual_constraint（vil_guard_agent 自仿真下行转发）才介入；
+            #   优先级 ESTOP > 碰撞闸 > 虚拟约束 > 地图围栏；超时/TTL 过期 fail-open。
+            #   zone 为 CARLA 左手系，换算 map 系按 Y 取反 + 原点偏置（孪生标定对齐）。
+            'enable_virtual_constraint': False,
+            'virtual_constraint_timeout': 1.0,
+            'virtual_speed_limit_max': 0.5,
+            'virtual_zone_origin_x': 0.0,
+            'virtual_zone_origin_y': 0.0,
             'use_sim_time': use_sim_time == 'true',
         }],
     )

@@ -1,4 +1,4 @@
-"""SIL Bridge Agent — HunterSim ↔ HunterEdge 真 SIL 桥接（V0.1.38）。
+"""SIL Bridge Agent — HunterSim ↔ HunterEdge 真 SIL 桥接（V0.2.0）。
 
 模块划分（便于在无 ROS 环境单测最易出错的纯逻辑）：
 * :mod:`sil_bridge_agent.codec`   坐标系转换 + 信封/payload 编解码（无 ROS 依赖）

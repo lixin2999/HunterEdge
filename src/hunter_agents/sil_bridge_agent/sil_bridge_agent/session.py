@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""SIL 会话状态机：sim_id 绑定、传感器断流看门狗、控制回传序号（V0.1.38）。
+r"""SIL 会话状态机：sim_id 绑定、传感器断流看门狗、控制回传序号（V0.2.0）。
 
 与 :mod:`sil_bridge_agent.codec` 一样**不依赖 rclpy / confluent_kafka**，
 纯逻辑可单测。ROS 节点只负责把这里的判定结果落到发布/生产动作上。
@@ -28,6 +28,8 @@ from typing import Any, Dict, Optional
 from .codec import (
     build_control_frame,
     envelope_meta,
+    envelope_sim_ts,
+    envelope_step_id,
     session_phase,
     session_sim_id,
     sim_id_from_topic,
@@ -81,6 +83,13 @@ class SessionState:
         self._last_sensor_ts: Optional[float] = None
         self._stop_zero_pending = False
         self._seq = 0
+        # V0.2.0 统一时钟契约：最近一帧的仿真时钟/步号（控制回传透传），
+        # 以及 boot 帧携带的 run/标定/种子（会话绑定与复现溯源）。
+        self._last_sim_ts: Optional[float] = None
+        self._last_step_id: Optional[int] = None
+        self._run_id = ""
+        self._calib_version = ""
+        self._seed: Optional[int] = None
 
         # 诊断计数（health/event 上报与本地日志用）
         self._sensor_frames: Dict[str, int] = {}
@@ -118,6 +127,36 @@ class SessionState:
         with self._lock:
             return f"carla.{self._sim_id}.edge_control" if self._sim_id else ""
 
+    @property
+    def sim_ts(self) -> Optional[float]:
+        """最近一帧传感器携带的仿真时钟（旧版仿真端无字段为 None）。"""
+        with self._lock:
+            return self._last_sim_ts
+
+    @property
+    def step_id(self) -> Optional[int]:
+        """最近一帧的同步步进序号。"""
+        with self._lock:
+            return self._last_step_id
+
+    @property
+    def run_id(self) -> str:
+        """boot 帧携带的平台批量执行 run ID（单实例执行为空串）。"""
+        with self._lock:
+            return self._run_id
+
+    @property
+    def calib_version(self) -> str:
+        """boot 帧携带的标定版本（缺失为空串）。"""
+        with self._lock:
+            return self._calib_version
+
+    @property
+    def seed(self) -> Optional[int]:
+        """boot 帧携带的确定性随机种子（缺失为 None）。"""
+        with self._lock:
+            return self._seed
+
     # ── 会话信令 ────────────────────────────────────────────────────────────
 
     def handle_session(self, envelope: Dict[str, Any], now: Optional[float] = None) -> str:
@@ -145,6 +184,20 @@ class SessionState:
                 self._stop_zero_pending = False
                 self._scene_id = str(meta.get("scene_id") or "")
                 self._map_id = str(meta.get("map_id") or "")
+                # V0.2.0：boot meta 透传 run/标定/种子与时钟（重复 boot 幂等刷新）
+                self._run_id = str(meta.get("run_id") or "")
+                self._calib_version = str(meta.get("calib_version") or "")
+                seed = meta.get("seed")
+                try:
+                    self._seed = int(seed) if seed is not None else None
+                except (TypeError, ValueError):
+                    self._seed = None
+                boot_sim_ts = envelope_sim_ts(meta)
+                if boot_sim_ts is not None:
+                    self._last_sim_ts = boot_sim_ts
+                boot_step_id = envelope_step_id(meta)
+                if boot_step_id is not None:
+                    self._last_step_id = boot_step_id
                 self._boot_ts = now
                 self._stop_ts = None
                 # boot 即视为链路新鲜：仿真端随后立刻馈送传感器，
@@ -171,6 +224,11 @@ class SessionState:
         self._map_id = ""
         self._last_sensor_ts = None
         self._stop_zero_pending = False
+        self._last_sim_ts = None
+        self._last_step_id = None
+        self._run_id = ""
+        self._calib_version = ""
+        self._seed = None
         self._sensor_frames.clear()
         self._control_frames = 0
         self._stale_episodes = 0
@@ -188,12 +246,26 @@ class SessionState:
             incoming = sim_id_from_topic(topic)
             return bool(incoming) and incoming == self._sim_id
 
-    def note_sensor(self, stream: str, now: Optional[float] = None) -> None:
-        """记录一帧已接受的传感器（刷新看门狗时间戳 + 分流计数）。"""
+    def note_sensor(
+        self,
+        stream: str,
+        now: Optional[float] = None,
+        sim_ts: Optional[float] = None,
+        step_id: Optional[int] = None,
+    ) -> None:
+        """记录一帧已接受的传感器（刷新看门狗时间戳 + 分流计数）。
+
+        V0.2.0：``sim_ts``/``step_id`` 非 None 时同步刷新会话时钟缓存
+        （控制回传透传与 ROS sim-time stamp 的唯一来源）。
+        """
         now = time.time() if now is None else now
         with self._lock:
             self._last_sensor_ts = now
             self._sensor_frames[stream] = self._sensor_frames.get(stream, 0) + 1
+            if sim_ts is not None:
+                self._last_sim_ts = float(sim_ts)
+            if step_id is not None:
+                self._last_step_id = int(step_id)
             if self._stale:
                 self._stale = False
 
@@ -262,12 +334,18 @@ class SessionState:
                 self._stop_zero_pending = False
                 self._seq += 1
                 self._control_frames += 1
-                return build_control_frame(0.0, 0.0, self._seq, int(now * 1e9))
+                return build_control_frame(
+                    0.0, 0.0, self._seq, int(now * 1e9),
+                    sim_ts=self._last_sim_ts, step_id=self._last_step_id,
+                )
             if not self._active or not self._sim_id:
                 return None
             self._seq += 1
             self._control_frames += 1
-            return build_control_frame(linear_x, angular_z, self._seq, int(now * 1e9))
+            return build_control_frame(
+                linear_x, angular_z, self._seq, int(now * 1e9),
+                sim_ts=self._last_sim_ts, step_id=self._last_step_id,
+            )
 
     def control_pending(self) -> bool:
         """是否还欠一帧 stop 零速收尾（节点退出前据此补发）。"""
@@ -319,6 +397,12 @@ class SessionState:
                 "rejected_frames": self._rejected_frames,
                 "stop_zero_pending": self._stop_zero_pending,
                 "uptime_s": round(now - self._boot_ts, 3) if self._boot_ts else None,
+                # V0.2.0 统一时钟契约与会话溯源（墙钟诊断仍由 sensor_age_ms 承载）
+                "sim_ts": self._last_sim_ts,
+                "step_id": self._last_step_id,
+                "run_id": self._run_id,
+                "calib_version": self._calib_version,
+                "seed": self._seed,
             }
 
 

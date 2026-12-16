@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""SIL Bridge Agent — HunterSim ↔ HunterEdge 真 SIL 桥接（V0.1.38）。
+r"""SIL Bridge Agent — HunterSim ↔ HunterEdge 真 SIL 桥接（V0.2.0）。
 
 把 CARLA 仿真传感器经 Kafka 注入 HunterEdge **真实输入话题**，再把全栈自动驾驶
 产出的 ``/cmd_vel`` 回传仿真，形成真 SIL 闭环（取代 HunterSim 侧的脚本自车）：
@@ -74,6 +74,8 @@ from .codec import (
     decode_rgb,
     envelope_meta,
     envelope_payload,
+    envelope_sim_ts,
+    envelope_step_id,
     flip_lidar_payload,
     latest_sensor_topic,
     sensor_topic_candidates,
@@ -176,6 +178,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "waypoints_map_dir": "",
     "waypoints_active_file": "",
     "watchdog_ms": 500,               # 传感器断流阈值，与仿真端/safety_guard 同口径
+    # ── 统一时钟契约（V0.2.0）──
+    # True：ROS 消息 stamp 用信封 sim_ts（仿真时钟）；要求下游同样按仿真
+    # 时间轴运行（仿真端发布 /clock，联调链路各节点 use_sim_time），否则
+    # TF/消息滤波器会把非 Unix epoch 的 stamp 判为异常。False：回退墙钟
+    # （V0.1.x 行为，混合时钟域联调时用）。墙钟诊断仍由 wall_ts_ns/
+    # sensor_age_ms 承载，不受本开关影响。
+    "use_sim_time": True,
     "sensor_topic_regex": SENSOR_TOPIC_REGEX,
     "consumer_group": "hunter-sil-bridge",
     # ── Topic 发现与静默自检（V0.2.6 / V0.2.7）──
@@ -330,6 +339,9 @@ class SilBridgeAgent:
         self._lock = threading.RLock()
         self._last_ego: Optional[Dict[str, Any]] = None
         self._last_cmd = (0.0, 0.0)
+        # V0.2.0：当前处理帧的仿真时钟（use_sim_time 时 ROS stamp 来源；
+        # 旧版仿真端无 sim_ts 字段为 None，_stamp 自动回退墙钟）。
+        self._frame_sim_ts: Optional[float] = None
         self._last_event_ts: Dict[str, float] = {}
         self._send_errors = 0
         self._publish_errors = 0
@@ -460,7 +472,7 @@ class SilBridgeAgent:
                 try:
                     from std_srvs.srv import Trigger
                     service = str(cfg.get("auto_start_service",
-                                         "/auto_mission/start_mapping_cruise"))
+                                          "/auto_mission/start_mapping_cruise"))
                     self._cruise_srv_type = Trigger
                     self._cruise_client = create_client(Trigger, service)
                     logger.info(
@@ -490,12 +502,26 @@ class SilBridgeAgent:
             logger.error("ROS2 spin 退出：%s", exc)
 
     def _stamp(self) -> Any:
-        """ROS 时间戳。
+        """ROS 时间戳（V0.2.0 统一时钟契约）。
 
-        ⚠ 用**墙钟**而非 sim_ts：CARLA 仿真经过秒不是 Unix epoch，直接当 stamp
-        会让下游 TF/消息滤波器判为「远古消息」全量丢弃（HunterSim A1 同根因）。
-        仿真时刻另经 ``wall_ts_ns``/``sim_ts`` 在链路诊断里透出。
+        ``use_sim_time=True`` 且当前帧携带 sim_ts 时，直接用仿真时钟构造
+        stamp（仿真端经 clock_hook 发布 /clock，联调链路同按仿真时间轴）；
+        旧版仿真端无 sim_ts 或开关关闭时回退墙钟。
+
+        ⚠ 历史教训（V0.1.x）：混合时钟域下把 CARLA 经过秒当 Unix epoch stamp
+        会让下游 TF/消息滤波器判为「远古消息」全量丢弃——故本开关默认只在
+        SIL 联调（全链路仿真时钟）开启，实车/混合域用 YAML 显式关闭。
+        仿真时刻与墙钟的对照另经 ``wall_ts_ns``/``sim_ts`` 在链路诊断里透出。
         """
+        sim_ts = self._frame_sim_ts
+        if bool(self.config.get("use_sim_time", True)) and sim_ts is not None:
+            from builtin_interfaces.msg import Time  # noqa: PLC0415  惰性导入
+            sec = int(sim_ts)
+            nanosec = int(round((sim_ts - sec) * 1e9))
+            if nanosec >= 1_000_000_000:  # 浮点 rounding 边界归一
+                sec += 1
+                nanosec -= 1_000_000_000
+            return Time(sec=sec, nanosec=max(0, nanosec))
         return self.ros_node.get_clock().now().to_msg()
 
     # ------------------------------------------------------------------
@@ -1482,6 +1508,9 @@ class SilBridgeAgent:
         # decode_envelope 已保证 stream 为非空 str（非法信封在那里即返回 None
         # 并被 reject），此处 cast 只向类型检查器表达该不变量，不新增运行时判定。
         stream = cast(str, envelope.get("stream"))
+        # V0.2.0：逐帧刷新仿真时钟缓存（use_sim_time 时 _stamp 的唯一来源；
+        # 会话帧同样携带 sim_ts，boot 后的首帧 ROS 消息即可用仿真时钟）。
+        self._frame_sim_ts = envelope_sim_ts(envelope)
         if stream == STREAM_SESSION:
             envelope["_topic"] = topic
             phase = self.session.handle_session(envelope)
@@ -1499,6 +1528,11 @@ class SilBridgeAgent:
                     logger.info("SIL 会话开始：sim_id=%s scene=%s map=%s watchdog=%dms",
                                 sim_id, stats["scene_id"], stats["map_id"],
                                 stats["watchdog_ms"])
+                    # V0.2.0：run/标定/种子溯源（单实例执行时三者均空，不打扰旧日志形态）
+                    if stats["run_id"] or stats["calib_version"] or stats["seed"] is not None:
+                        logger.info("SIL 会话溯源：run_id=%s calib_version=%s seed=%s",
+                                    stats["run_id"] or "-", stats["calib_version"] or "-",
+                                    stats["seed"])
                     self._last_ego = None
                     self._apply_map_waypoints(stats["map_id"])
                     self._schedule_auto_start(sim_id)
@@ -1527,7 +1561,10 @@ class SilBridgeAgent:
         # 断流的检测/告警/事件上报由 watchdog_loop 低频负责。
         # V0.3.7：提到限频**之前**——被限频丢掉的帧同样证明链路还在来数据；放在限频后
         #   会让突发流（多数帧被丢）的 sensor age 失真，甚至误判注入断流。
-        self.session.note_sensor(stream, now)
+        self.session.note_sensor(
+            stream, now,
+            sim_ts=envelope_sim_ts(envelope), step_id=envelope_step_id(envelope),
+        )
         # V0.3.7：限频用**帧自身时间戳**而不是处理时刻。consumer.poll(0.2) 逐条吐出同一
         #   fetch 批的积压消息，连续处理的时间差是微秒级；用处理时刻会把 14.9Hz 的
         #   ego_state 砍到 6.1Hz（现场 10s 窗口：收 61 + 限频丢 88 ⇒ 59% 误丢，配置 20fps）。

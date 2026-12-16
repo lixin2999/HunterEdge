@@ -390,6 +390,16 @@ DataAgent::DataAgent(const rclcpp::NodeOptions & options)
   health_sub_ = create_subscription<hunter_msgs::msg::SystemHealth>(
     "/system/health", rclcpp::SensorDataQoS(),
     std::bind(&DataAgent::healthCallback, this, std::placeholders::_1));
+  // V0.4.0 telemetry safety 段数据源（契约 V1.29.0 可选段）：
+  //   /safety/state —— safety_guard 2Hz "STATE|detail" 心跳（reliable KEEP_LAST(10)）；
+  //   /safety/virtual_constraint —— vil_guard_agent 虚拟约束活跃态（reliable KEEP_LAST(1)）。
+  //   两者仅 nav/VIL 联调时存在；未到达时 telemetry 省略 safety 段（旧版兼容）。
+  safety_state_sub_ = create_subscription<std_msgs::msg::String>(
+    "/safety/state", rclcpp::QoS(10).reliable(),
+    std::bind(&DataAgent::safetyStateCallback, this, std::placeholders::_1));
+  virtual_constraint_sub_ = create_subscription<std_msgs::msg::String>(
+    "/safety/virtual_constraint", rclcpp::QoS(1).reliable(),
+    std::bind(&DataAgent::virtualConstraintCallback, this, std::placeholders::_1));
 
   // Kafka + SQLite 初始化
   kafkaInit();
@@ -533,6 +543,28 @@ void DataAgent::healthCallback(const hunter_msgs::msg::SystemHealth::SharedPtr m
 {
   health_ = *msg;
   health_received_ = true;
+}
+
+void DataAgent::safetyStateCallback(const std_msgs::msg::String::SharedPtr msg)
+{
+  // 非法帧（词表外字符/空）不更新缓存，避免脏状态进契约报文转 DLQ
+  const std::string name = parseSafetyStateName(msg->data);
+  if (name.empty()) {
+    return;
+  }
+  safety_state_ = name;
+  safety_state_received_ = true;
+  safety_state_stamp_ = this->now();
+}
+
+void DataAgent::virtualConstraintCallback(const std_msgs::msg::String::SharedPtr msg)
+{
+  // 无法解析时保留上一帧值（fail-open 由 safety_guard 超时参数兜底，
+  // 遥测只如实反映最近一帧；vil_guard 失效时会发 {"active":false} 自纠正）
+  bool active = false;
+  if (parseVirtualConstraintActive(msg->data, active)) {
+    virtual_constraint_active_ = active;
+  }
 }
 
 void DataAgent::packAndPublish()
@@ -895,6 +927,18 @@ std::string DataAgent::buildTelemetryJson()
 
   // ---- system（7 项，全部必填）----
   oss << "," << buildSystemSegment();
+
+  // ---- safety（V1.29.0 可选段：safety_guard 状态回灌，供 vil-forwarder
+  //      透传至 carla_vil_state.safety → 仿真端孪生体显示/虚实一致性评估）----
+  // 未收到 /safety/state（非 nav 模式/旧版 safety_guard）→ 整段省略，
+  // 平台按“旧版车端未上报”理解，存量行为不变。
+  if (safety_state_received_) {
+    SafetySegmentInput seg;
+    seg.state = safety_state_;
+    seg.virtual_constraint_active = virtual_constraint_active_;
+    seg.source_timestamp = safety_state_stamp_.seconds();
+    oss << "," << buildSafetySegmentJson(seg);
+  }
 
   oss << "}";
   return oss.str();

@@ -37,7 +37,20 @@ install(TARGETS safety_guard
   DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY
+  include/
+  DESTINATION include)
+
+install(DIRECTORY
   launch
   DESTINATION share/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  # V0.1.19 虚拟约束仲裁纯逻辑单测（无 ROS 依赖，host 可编译）
+  ament_add_gtest(test_virtual_constraint test/test_virtual_constraint.cpp)
+  target_include_directories(test_virtual_constraint PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(test_virtual_constraint PRIVATE cxx_std_17)
+endif()
 
 ament_package()

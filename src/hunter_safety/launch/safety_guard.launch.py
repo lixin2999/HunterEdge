@@ -58,6 +58,12 @@ def generate_launch_description():
                 #   必须一致，否则单独起本节点会复现「有时遥控指令车不动」的误判零速。
                 'enable_remote_bridge': True,
                 'remote_timeout': 2.0,
+                # V0.1.19 VIL 虚拟约束仲裁（默认关，与生产 hunter_autonomous_nav.launch.py 同源）：
+                #   平台显式开启后 /safety/virtual_constraint（vil_guard_agent）才介入；
+                #   超时/TTL 过期 fail-open，虚拟限速封顶 0.5m/s，危险区复用 stop/slow 滞环。
+                'enable_virtual_constraint': False,
+                'virtual_constraint_timeout': 1.0,
+                'virtual_speed_limit_max': 0.5,
                 'use_sim_time': False,
             }],
         ),

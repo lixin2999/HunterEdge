@@ -1,4 +1,4 @@
-# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.3.9 / HunterSim V3.10.5）
+# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.4.0 / HunterSim V3.11.0）
 #
 # ⚠ 安全约定：本文件**不写任何凭据**。Broker / SCRAM 口令 / mTLS 证书路径统一来自
 #   /etc/hunter/kafka/kafka.properties（目录 0750 / properties 0640 / 私钥 0600，不入版本库）。
@@ -34,6 +34,11 @@ sil_bridge_agent:
     # 传感器断流阈值：与仿真端 EdgeLinkSettings.watchdog_ms 和车端 safety_guard
     # scan_timeout/cmd_timeout(0.5s) 同口径。断流即停发 ROS 帧，让车端超时停车语义生效。
     watchdog_ms: 500
+    # ── 统一时钟契约（V0.2.0）──
+    # true：ROS 消息 stamp 用上行信封 sim_ts（仿真时钟），控制回传透传
+    # sim_ts/step_id；要求联调链路同按仿真时间轴（仿真端发布 /clock）。
+    # false：回退墙钟 stamp（V0.1.x 行为，混合时钟域联调时用）。
+    use_sim_time: true
     sensor_topic_regex: "^carla\\..+\\.edge_sensor$"   # librdkafka：以 ^ 开头即正则订阅
     consumer_group: "hunter-sil-bridge"
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CARLA ↔ ROS 编解码与坐标系转换（V0.1.38 真 SIL 桥接）。
+"""CARLA ↔ ROS 编解码与坐标系转换（V0.2.0 真 SIL 桥接）。
 
 本模块**不依赖 rclpy / ROS 消息类型**，只产出纯 Python 数据结构与字节，
 由 :mod:`sil_bridge_agent.sil_bridge_agent` 装配成 ROS 消息。这样坐标转换、
@@ -43,7 +43,9 @@ Topic ``carla.{sim_id}.edge_sensor``，JSON 信封::
 * ``ego_state`` JSON ``{speed_ms, velocity[3], yaw_rate, angular_velocity[3], pose{...}}``
 * ``session``   空 payload，meta ``{phase: boot|stop, sim_id, scene_id, map_id, ...}``
 
-下行 Topic ``carla.{sim_id}.edge_control``：``{linear_x, angular_z, wall_ts_ns, seq}``。
+下行 Topic ``carla.{sim_id}.edge_control``：``{linear_x, angular_z, wall_ts_ns, seq}``，
+V0.2.0 可选携带 ``sim_ts``/``step_id``（统一时钟契约，仿真端看门狗叠加
+sim-time 滞后判据；旧版仿真端无字段时忽略）。
 """
 from __future__ import annotations
 
@@ -176,6 +178,33 @@ def envelope_meta(envelope: Dict[str, Any]) -> Dict[str, Any]:
     """取 meta（非 dict 时返回空 dict，调用方无需再判类型）。"""
     meta = envelope.get("meta")
     return meta if isinstance(meta, dict) else {}
+
+
+def envelope_sim_ts(source: Dict[str, Any]) -> Optional[float]:
+    """安全取仿真时钟 ``sim_ts``（V0.2.0 统一时钟契约）。
+
+    适用于上行信封与 session boot meta（两者同名字段）；缺失/非法/非有限
+    返回 None（旧版仿真端无此字段，调用方回退墙钟语义）。
+    """
+    value = source.get("sim_ts")
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def envelope_step_id(source: Dict[str, Any]) -> Optional[int]:
+    """安全取同步步进序号 ``step_id``（缺失/非法返回 None）。"""
+    value = source.get("step_id")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def session_phase(envelope: Dict[str, Any]) -> Optional[str]:
@@ -414,19 +443,33 @@ def decode_rgb(payload: bytes, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]
 
 
 def build_control_frame(
-    linear_x: float, angular_z: float, seq: int, wall_ts_ns: Optional[int] = None
+    linear_x: float,
+    angular_z: float,
+    seq: int,
+    wall_ts_ns: Optional[int] = None,
+    sim_ts: Optional[float] = None,
+    step_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """构造下行控制帧（Twist 语义，与仿真端 ``_handle_control`` 对齐）。
 
     仿真端按 ``seq`` 单调去重（``seq <= last`` 直接丢弃），故 seq 必须严格递增；
     ``wall_ts_ns`` 供仿真端算控制延迟（B4 面板链路卡片消费）。
+
+    V0.2.0：``sim_ts``/``step_id`` 可选透传（统一时钟契约）：仅在非 None 时
+    写入，旧版调用产出的帧与 V0.1.x 逐字节一致；仿真端据此叠加 sim-time
+    滞后判据（控制帧绑定的仿真时刻落后当前 sim_time 超阈 → stale）。
     """
-    return {
+    frame: Dict[str, Any] = {
         "linear_x": _f(linear_x),
         "angular_z": _f(angular_z),
         "wall_ts_ns": int(wall_ts_ns if wall_ts_ns is not None else time.time() * 1e9),
         "seq": int(seq),
     }
+    if sim_ts is not None:
+        frame["sim_ts"] = float(sim_ts)
+    if step_id is not None:
+        frame["step_id"] = int(step_id)
+    return frame
 
 
 def _decode_json(payload: bytes) -> Optional[Dict[str, Any]]:
@@ -446,6 +489,7 @@ __all__ = [
     "carla_position_to_ros", "carla_angular_to_ros", "carla_euler_to_ros",
     "euler_to_quaternion", "carla_pose_to_ros_quaternion",
     "decode_envelope", "envelope_payload", "envelope_meta",
+    "envelope_sim_ts", "envelope_step_id",
     "session_phase", "session_sim_id", "sim_id_from_topic",
     "sim_id_stamp", "sensor_topic_candidates", "latest_sensor_topic", "topic_age_s",
     "decode_imu", "decode_ego_state", "decode_depth",

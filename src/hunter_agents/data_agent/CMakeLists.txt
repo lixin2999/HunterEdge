@@ -56,6 +56,13 @@ if(BUILD_TESTING)
     target_include_directories(test_health_ip PRIVATE include)
     target_compile_features(test_health_ip PRIVATE cxx_std_17)
   endif()
+
+  # V0.4.0 telemetry safety 段纯逻辑单测（header-only，无 ROS 依赖）
+  ament_add_gtest(test_safety_segment test/test_safety_segment.cpp)
+  if(TARGET test_safety_segment)
+    target_include_directories(test_safety_segment PRIVATE include)
+    target_compile_features(test_safety_segment PRIVATE cxx_std_17)
+  endif()
 endif()
 
 ament_package()

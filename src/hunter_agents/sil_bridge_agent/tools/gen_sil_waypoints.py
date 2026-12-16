@@ -43,7 +43,7 @@ import math
 import os
 import sys
 import time
-from typing import Any, List, Optional
+from typing import Any, List
 
 # ─── 坐标转换：优先复用 codec（唯一事实源），独立运行时用同式回退 ───────────
 try:

@@ -342,6 +342,8 @@ def test_stats_shape_and_no_credentials() -> None:
         "watchdog_ms", "sensor_age_ms", "sensor_fresh", "stale", "stale_episodes",
         "sensor_frames", "control_frames", "rejected_frames", "stop_zero_pending",
         "uptime_s",
+        # V0.2.0 统一时钟契约与会话溯源
+        "sim_ts", "step_id", "run_id", "calib_version", "seed",
     }
     assert set(st) == expected
     assert st["sensor_age_ms"] is None and st["uptime_s"] is None

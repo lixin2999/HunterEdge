@@ -13,6 +13,9 @@
     V0.0.87 新增地图边界监护（/map + /amcl_pose）：车辆距未建图(unknown)/
     界外栅格过近自动限速/零速，测试模式下越界自动中止，保证行驶范围
     不超出已采集地图区域。
+    V0.1.19 新增 VIL 虚拟约束仲裁（/safety/virtual_constraint，默认关）：
+    仿真下行虚拟限速/危险区作为唯一仲裁点并入本闸，优先级
+    ESTOP > 碰撞闸 > 虚拟约束 > 地图围栏，超时/TTL 过期 fail-open。
     数据源为 /scan（pointcloud_to_laserscan 直出），不依赖感知融合链，
     与决策层（auto_mission/decision_making）互为冗余。
   </description>
@@ -32,6 +35,8 @@
   <depend>hunter_msgs</depend>
 
   <exec_depend>ros2launch</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

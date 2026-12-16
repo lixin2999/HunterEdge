@@ -19,6 +19,7 @@
 
 #include "data_agent/health_ip.hpp"
 #include "data_agent/kafka_access.hpp"
+#include "data_agent/safety_segment.hpp"
 #include "hunter_msgs/msg/chassis_command.hpp"
 #include "hunter_msgs/msg/chassis_state.hpp"
 #include "hunter_msgs/msg/detected_object_array.hpp"
@@ -26,6 +27,7 @@
 #include "hunter_msgs/msg/trajectory.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "std_msgs/msg/string.hpp"
 
 namespace data_agent
 {
@@ -45,6 +47,9 @@ private:
   void trajectoryCallback(const hunter_msgs::msg::Trajectory::SharedPtr msg);
   void controlCallback(const hunter_msgs::msg::ChassisCommand::SharedPtr msg);
   void healthCallback(const hunter_msgs::msg::SystemHealth::SharedPtr msg);
+  // V0.4.0 telemetry safety 段（契约 V1.29.0 可选段，供 vil-forwarder 回灌仿真端）
+  void safetyStateCallback(const std_msgs::msg::String::SharedPtr msg);
+  void virtualConstraintCallback(const std_msgs::msg::String::SharedPtr msg);
 
   // 定时器
   void packAndPublish();   // 遥测打包 + 上报
@@ -85,8 +90,9 @@ private:
   void triggerBagRecord(const std::string & event_type);
 
   // JSON 打包（HunterCore contracts/kafka/schemas/telemetry.schema.json、
-  // health.schema.json：**六段嵌套结构 + additionalProperties:false**，
-  // 平台 data-collector 以 schema_name="auto" 校验，字段不符即转 DLQ）
+  // health.schema.json：**六段嵌套结构 + 可选 safety 段（V1.29.0）+
+  // additionalProperties:false**，平台 data-collector 以 schema_name="auto" 校验，
+  // 字段不符即转 DLQ）
   std::string buildTelemetryJson();
   std::string buildHealthJson();
   // 契约 system 段（遥测与 health 共用，契约明确“系统段字段与遥测完全一致”）
@@ -148,6 +154,10 @@ private:
   rclcpp::Subscription<hunter_msgs::msg::Trajectory>::SharedPtr trajectory_sub_;
   rclcpp::Subscription<hunter_msgs::msg::ChassisCommand>::SharedPtr control_sub_;
   rclcpp::Subscription<hunter_msgs::msg::SystemHealth>::SharedPtr health_sub_;
+  // V0.4.0 safety 段数据源：/safety/state（safety_guard 2Hz 心跳）+
+  // /safety/virtual_constraint（vil_guard_agent，仅 nav/VIL 联调时存在）
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr safety_state_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr virtual_constraint_sub_;
 
   // 定时器
   rclcpp::TimerBase::SharedPtr pack_timer_;
@@ -166,6 +176,12 @@ private:
   bool localization_received_{false};
   bool control_received_{false};
   bool health_received_{false};
+
+  // V0.4.0 telemetry safety 段缓存（最新值；未收到 /safety/state 时整段省略）
+  std::string safety_state_;
+  bool safety_state_received_{false};
+  bool virtual_constraint_active_{false};
+  rclcpp::Time safety_state_stamp_{0, 0, RCL_ROS_TIME};
 
   // ── HunterCore 契约上报所需的统计量（contracts/kafka/schemas/*.schema.json）──
   std::uint64_t seq_{0};                        // 遥测序号（契约 seq：单调递增，平台幂等/丢包检测）

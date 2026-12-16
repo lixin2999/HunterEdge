@@ -1,0 +1,36 @@
+[Unit]
+Description=HUNTER VIL Guard Agent (CARLA virtual constraints -> /safety/virtual_constraint for safety_guard)
+Documentation=file:///etc/hunter/README_agent_env
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONUNBUFFERED=1
+# 由 hunter_core_setup.sh 生成：HUNTER_WS_PREFIX 指向 colcon 安装目录
+EnvironmentFile=-/etc/hunter/agent_env.sh
+# ⚠ 仅 VIL 联调时启用本单元；safety_guard 的 enable_virtual_constraint 默认关闭，
+#   未开启时本 Agent 输出不被消费，实车安全语义不变。
+# ⚠ 可执行文件定位（沿用 sil-bridge 形态）：colcon 默认**隔离安装**，
+#   包前缀是 <安装根>/<pkg>；按「隔离安装 → 合并安装 → 源码树」依次探测。
+# ⚠ 必须导出 RMW_IMPLEMENTATION：否则本 Agent 用默认 FastDDS 而 hunter-edge 用
+#   CycloneDDS，/safety/virtual_constraint 跨服务不可见。
+ExecStart=/bin/bash -c 'R="${HUNTER_WS_PREFIX:-$HOME/HunterEdge/install}"; S="${HUNTER_SRC_DIR:-$HOME/HunterEdge}"; source "${HUNTER_ROS_SETUP:-/opt/ros/humble/setup.bash}" >/dev/null 2>&1 || true; source "$R/setup.bash" >/dev/null 2>&1 || true; export RMW_IMPLEMENTATION="${HUNTER_RMW_IMPLEMENTATION:-}"; for c in "$R/vil_guard_agent/lib/vil_guard_agent/vil_guard_node" "$R/lib/vil_guard_agent/vil_guard_node" "$S/src/hunter_agents/vil_guard_agent/scripts/vil_guard_node"; do if [ -f "$c" ]; then exec "$c" --config "${HUNTER_VIL_GUARD_CONFIG:-/etc/hunter/vil_guard_params.yaml}"; fi; done; echo "[vil-guard] 未找到 vil_guard_node（三个候选路径都不存在）：$R/vil_guard_agent/lib/vil_guard_agent/vil_guard_node | $R/lib/vil_guard_agent/vil_guard_node | $S/src/hunter_agents/vil_guard_agent/scripts/vil_guard_node；处置：colcon build --symlink-install --packages-select vil_guard_agent，并核对 /etc/hunter/agent_env.sh 的 HUNTER_WS_PREFIX/HUNTER_SRC_DIR" >&2; exit 1'
+Restart=on-failure
+RestartSec=5
+# ⚠ 停止语义（沿用 sil-bridge 形态）：SIGTERM 会让 Python 直接终止、不走 finally →
+#   收尾空约束丢失 → safety_guard 只能靠 virtual_constraint_timeout 兜底解除。
+#   SIGINT 抛 KeyboardInterrupt → shutdown() 发收尾空约束 + consumer close + 关节点。
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

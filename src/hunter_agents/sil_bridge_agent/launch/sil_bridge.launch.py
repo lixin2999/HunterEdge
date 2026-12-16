@@ -1,4 +1,4 @@
-r"""sil_bridge.launch.py — 真 SIL 桥接 Agent 启动入口（HunterEdge V0.1.38）。
+r"""sil_bridge.launch.py — 真 SIL 桥接 Agent 启动入口（HunterEdge V0.2.0）。
 
 与 remote_agent.launch.py 同形态：只拉起一个独立进程（进程内自建 ROS 节点），
 参数经 --config 传入 YAML，不用 ros__parameters 声明式参数。
