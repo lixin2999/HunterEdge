@@ -7851,6 +7851,62 @@ sudo systemctl start hunter-edge
 
 
 
+## V0.4.1（Date：2026-12-16）
+
+**主题：SIL 现场回归收口——sil_bridge 时钟域回退墙钟（修 V0.4.0 回归）+ 自动巡航 client 回调组隔离与重试节流 + hunter_sil_up.sh ③/③a 当轮日志切片 + auto_mission start_mapping_cruise 幂等**
+
+### 一、背景与定性（2026-12-16 现场四轮 SIL 联调）
+
+- **现场形态**：09:47 起 `hunter_sil_up.sh` 长驻（脚本 6906 / launch 6928 / sil_bridge_node 6933 / auto_mission_node 6945 跨 4 轮未重启）；仿真每轮下发场景后车不动，`/cmd_vel` 20Hz 全零；`[巡航] /perception/fused_objects 超时，停车等待` 持续刷屏（约 221 次 × 3s）；桥接自动巡航连续 **120/120 次**「等待服务应答超时（5.0s）」（每轮 30 次打满后 WARN 放弃），而 auto_mission 端每次实际都已执行并打 `自动巡航已启动`；脚本 ③ 却每轮都打印「巡航已发起（桥接自动巡航）」。
+- **实证链（第 4 轮 `sim-20261216032651-a4f27a96` 取证）**：
+  - 时钟域：`ros2 topic echo /lidar_points --once --field header.stamp` → `sec: 6 nanosec: 631419055`（仿真经过秒，非墙钟 epoch 1.79e9）⇒ 桥接仍按信封 `sim_ts` 打 stamp；`/perception/lidar_objects` stamp `sec: 9.77` ⇒ lidar_perception 活着且透传输入 stamp；`ros2 topic hz /perception/lidar_objects` ≈2.5~2.7Hz（min 0.004s / max 1.500s，成簇）。
+  - 因果链：`sensor_fusion.fuseAndPublish()` 用 `this->now()`（墙钟 epoch）减 sim 秒戳恒超时 → `if (!lidar_valid && !vision_valid) return;` → `/perception/fused_objects` 零发布 → auto_mission `isPerceptionAlive()` 恒 false → 巡航早退发零速。TF 同根因被 tf2 判「data from the past」丢弃。
+  - 服务超时：上一轮 probe（新建短命进程、同样写法 + `MultiThreadedExecutor(4)` + 后台等待线程）0.05s 成功；长驻桥接进程 120/120 超时、服务端均已执行 ⇒ 非写法/非服务端问题，锁定长驻进程自身回调组竞争。
+  - 附带发现：`/perception/vision_objects` 两次 6s `hz` 全空（0 帧）——`vision_perception` 是 `rclcpp_lifecycle::LifecycleNode`，`on_configure` 中 `trt_.loadEngine("/data/models/yolov8s.engine")` 失败即返回 FAILURE（未激活则零发布），需车端 `grep -i 'vision_perception\|TensorRT' /tmp/hunter_sil_up.log` 与 `pgrep -af vision_perception` 另行定位；`sensor_fusion` 允许纯激光降级，**vision 零帧非车不动必要条件**。
+
+### 二、变更清单
+
+**A. sil_bridge_agent（V0.2.0 → V0.2.1，修 V0.4.0 回归）**
+
+| 文件 | 变更 |
+| --- | --- |
+| `sil_bridge_agent.py` | ① `DEFAULT_CONFIG["use_sim_time"]` True→**False**，`_stamp()` 缺省 False（默认墙钟，注释写明 2026-12-16 现场教训与启用 sim_ts 的前置条件）；② `init_ros` 巡航 client 挂独立 `ReentrantCallbackGroup`（lazy import + try/except 降级，与 `/cmd_vel` 默认 MutuallyExclusive 组隔离）；③ `_tick_auto_start` 重试间隔从阻塞调用返回后起算（`call_elapsed = time.time() - call_started`，`_arm_due_ts = now + call_elapsed + retry_interval`），修「一次 5s 超时把 due 甩在过去 ⇒ 5.2s 连打 30 次≈157s 烧光整轮」 |
+| `config/sil_bridge_params.yaml` | `use_sim_time: false`（V0.4.1 默认回退墙钟；注明只有仿真端发布 `/clock` 且全链路 `use_sim_time=true` 才可开启；控制帧 `sim_ts/step_id` 透传不受影响） |
+
+**B. auto_mission（start_mapping_cruise 幂等化）**
+
+- `startCruiseCallback` 记录 `was_active` 与原航点快照，热重载后比对数量与 `x/y/yaw`：**已在巡航且航点未变时保持 `current_wp_idx_` 与 `cruise_obstacle_wait_`**（旧版每次成功都把车拖回起点，脚本兜底/桥接重试会每 5.2s 重置一次进度）；消息保留「自动巡航已启动，共 N 个航点，直行速度上限 X m/s」前缀（兼容脚本 ③a 正则），追加「（已在巡航且航点未变：保持当前进度，当前航点 #N）」。
+
+**C. hunter_sil_up.sh（V0.3.9 → V0.4.1，修 ③/③a/⑤b 全日志 grep 假阳性）**
+
+- `arm_and_verify` 新增当轮日志切片：按最后一个 `SIL 会话开始：sim_id=<当轮>` 锚点 `tail -n +N` 生成临时切片 `round_log`，③ 的排队/成功判据与循环、③a 回显、⑤b 复核全部改在切片内 grep；**删除**原 `grep -q "自动巡航已启动" "$LOG_FILE"` 分支（它让 `bridge_armed` 从首轮起恒 1，兜底 `ros2 service call` 从未执行）；③a 由 `grep -m1`（全日志首条）改「切片内 tail -n 1」；函数末尾清理切片文件。
+
+**D. 单测（`sil_bridge_agent/test/test_sil_bridge_node.py`）**
+
+- 四类回归守卫：`test_default_config_uses_wall_clock_stamp`（默认配置墙钟 + `DEFAULT_CONFIG` 断言）、`test_stamp_uses_envelope_sim_ts_when_sim_time_enabled` / `test_stamp_sim_ts_nanosec_rounding_carry`（改显式 `use_sim_time=True`）、`test_stamp_falls_back_to_wall_clock_without_sim_ts`（显式开启但无 sim_ts 仍回退墙钟）；新增 `test_cruise_client_uses_reentrant_callback_group`（假 `rclpy.callback_groups` / `std_srvs.srv` + FakeNode.create_client 记录入参）、`test_auto_cruise_retry_due_counts_blocking_call_elapsed`（慢 client 0.3s + 超时 0.5s，验证 due ≥ now+0.5+1.0 且未到 due 不重打）。
+
+### 三、验证
+
+- 本机：`py -3.12 -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **195 passed**（原 190 + 5 条新增/改写，全绿）。
+- ⚠ 本机未做（Windows 无 bash / 无 ROS2）：`bash -n src/hunter_bringup/scripts/hunter_sil_up.sh`；`auto_mission` C++ 编译与现场实跑。
+
+### 四、未闭环
+
+1. **现场重编与重跑验证（必做）**：车端 `rm -rf build/auto_mission install/auto_mission && colcon build --symlink-install --packages-select sil_bridge_agent auto_mission hunter_bringup`（桥接为纯 Python 但 `sil_bridge_params.yaml` 走 install 拷贝，需重编或手工覆盖到 install/share；auto_mission 为 C++ 必重编）；先停旧进程（09:47 那批长驻进程）再重跑 `hunter_sil_up.sh`。验收：`ros2 topic echo /lidar_points --once --field header.stamp` 秒数为墙钟 epoch（~1.79e9）；`ros2 topic hz /perception/fused_objects` 恢复非零；`/cmd_vel` 非零；`SIL 自动巡航：调用 … 成功` 出现或脚本兜底 ③ 成功发起。
+2. **桥接 client 超时是否根治待现场复核**：`ReentrantCallbackGroup` 为防御式修复，若现场仍超时，脚本当轮切片后兜底 `ros2 service call` 会真正生效（且 auto_mission 幂等保证不重置进度）。
+3. **vision_perception 零帧（独立条目）**：`grep -i 'vision_perception\|TensorRT' /tmp/hunter_sil_up.log`、`pgrep -af vision_perception`，重点查 `/data/models/yolov8s.engine` 存在性与 TensorRT 10.3 加载日志；非本轮车不动必要条件。
+4. **lidar_objects 成簇（max gap 1.5s）与 `sensor_fusion lidar_timeout=0.3s`**：修好时钟域后若 `fused_objects` 仍频繁断档，再按实测将 `lidar_timeout` 放宽（先取证不盲改）。
+
+### 五、文档同步
+
+三册版本头升 **V2.64**（基线 V0.4.1）：
+
+- `README.md`：版本头；§15.7 时钟纪律改回默认墙钟（记 2026-12-16 教训）；§15.8 `use_sim_time` 默认改 false；§15.9 单测数 159→195 并补 V0.4.1 判读；模块表 sil_bridge 行补 V0.4.1。
+- `User_Manual.md`：版本头；§6.2 排障表新增【V0.4.1】行；§11.7 第 5 条 use_sim_time 配套改写。
+- `Deployment_Guide.md`：版本头与变化块；版本表新增 V0.4.1 行；§9.3 参数表 `use_sim_time` 默认改 false；§9.4 补 V0.4.1 判读与 launch 注记。
+
+
+
 
 
 

@@ -178,13 +178,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "waypoints_map_dir": "",
     "waypoints_active_file": "",
     "watchdog_ms": 500,               # 传感器断流阈值，与仿真端/safety_guard 同口径
-    # ── 统一时钟契约（V0.2.0）──
-    # True：ROS 消息 stamp 用信封 sim_ts（仿真时钟）；要求下游同样按仿真
-    # 时间轴运行（仿真端发布 /clock，联调链路各节点 use_sim_time），否则
-    # TF/消息滤波器会把非 Unix epoch 的 stamp 判为异常。False：回退墙钟
-    # （V0.1.x 行为，混合时钟域联调时用）。墙钟诊断仍由 wall_ts_ns/
-    # sensor_age_ms 承载，不受本开关影响。
-    "use_sim_time": True,
+    # ── 统一时钟契约（V0.2.0；V0.4.1 起默认墙钟）──
+    # True：ROS 消息 stamp 用信封 sim_ts（仿真时钟）；前置条件是**整条联调链路
+    #   同按仿真时间轴**（仿真端发布 /clock 且各节点 use_sim_time=true）。只开本端
+    #   会把非 Unix epoch 的 stamp 送进墙钟下游：sensor_fusion 新鲜度判定
+    #   (this->now() 墙钟 − 消息 sim 秒戳) 恒超时 → /perception/fused_objects
+    #   零发布 → 巡航判感知超时停车（2026-12-16 V0.4.0 现场）。
+    # False（默认）：墙钟 stamp，与 hunter_sil.launch.py「时钟纪律」一致
+    #   （SIL 固定墙钟、链路无 /clock 发布者）。控制回传帧的 sim_ts/step_id 透传
+    #   由会话缓存驱动，不受本开关影响。墙钟诊断仍由 wall_ts_ns/sensor_age_ms 承载。
+    "use_sim_time": False,
     "sensor_topic_regex": SENSOR_TOPIC_REGEX,
     "consumer_group": "hunter-sil-bridge",
     # ── Topic 发现与静默自检（V0.2.6 / V0.2.7）──
@@ -474,7 +477,20 @@ class SilBridgeAgent:
                     service = str(cfg.get("auto_start_service",
                                           "/auto_mission/start_mapping_cruise"))
                     self._cruise_srv_type = Trigger
-                    self._cruise_client = create_client(Trigger, service)
+                    # V0.4.1：client 挂独立 ReentrantCallbackGroup，与 /cmd_vel 订阅
+                    # 所在的默认 MutuallyExclusive 组隔离。2026-12-16 现场：长驻进程里
+                    # call_async 连续 120 次 5s 拿不到应答（服务端每次都执行了），新建
+                    # 同写法的短命 probe 却 0.05s 成功——同组回调竞争下的应答回程不可
+                    # 依赖，隔离回调组后再叠加脚本兜底（hunter_sil_up.sh ③）。
+                    client_kwargs: Dict[str, Any] = {}
+                    try:
+                        from rclpy.callback_groups import (  # noqa: PLC0415
+                            ReentrantCallbackGroup,
+                        )
+                        client_kwargs["callback_group"] = ReentrantCallbackGroup()
+                    except Exception:  # noqa: BLE001  旧 rclpy 无该模块时退回默认组
+                        logger.debug("ReentrantCallbackGroup 不可用，巡航 client 用默认回调组")
+                    self._cruise_client = create_client(Trigger, service, **client_kwargs)
                     logger.info(
                         "SIL 自动巡航客户端已就绪：%s（会话 boot 后 %.1fs 自动调用）",
                         service, float(cfg.get("auto_start_delay_s", 2.0) or 0.0))
@@ -504,17 +520,19 @@ class SilBridgeAgent:
     def _stamp(self) -> Any:
         """ROS 时间戳（V0.2.0 统一时钟契约）。
 
-        ``use_sim_time=True`` 且当前帧携带 sim_ts 时，直接用仿真时钟构造
-        stamp（仿真端经 clock_hook 发布 /clock，联调链路同按仿真时间轴）；
-        旧版仿真端无 sim_ts 或开关关闭时回退墙钟。
+        **默认墙钟**（``use_sim_time=False``，V0.4.1 起）：SIL 全栈固定墙钟、
+        链路无 /clock 发布者（hunter_sil.launch.py「时钟纪律」）。只有显式
+        ``use_sim_time=True`` 且当前帧携带 sim_ts 时才用仿真时钟构造 stamp
+        （前置条件：仿真端发布 /clock 且全链路各节点 use_sim_time=true）。
 
-        ⚠ 历史教训（V0.1.x）：混合时钟域下把 CARLA 经过秒当 Unix epoch stamp
-        会让下游 TF/消息滤波器判为「远古消息」全量丢弃——故本开关默认只在
-        SIL 联调（全链路仿真时钟）开启，实车/混合域用 YAML 显式关闭。
+        ⚠ 2026-12-16 现场教训（V0.4.0 回归）：只把本端切成 sim_ts、下游仍墙钟
+        时，sensor_fusion 用 ``this->now()``（墙钟 epoch）减消息 sim 秒戳恒超时
+        → ``/perception/fused_objects`` 零发布 → 巡航判感知超时停车，且 TF 被
+        tf2 判「data from the past」整轮丢弃。
         仿真时刻与墙钟的对照另经 ``wall_ts_ns``/``sim_ts`` 在链路诊断里透出。
         """
         sim_ts = self._frame_sim_ts
-        if bool(self.config.get("use_sim_time", True)) and sim_ts is not None:
+        if bool(self.config.get("use_sim_time", False)) and sim_ts is not None:
             from builtin_interfaces.msg import Time  # noqa: PLC0415  惰性导入
             sec = int(sim_ts)
             nanosec = int(round((sim_ts - sec) * 1e9))
@@ -1454,7 +1472,13 @@ class SilBridgeAgent:
             return False
         service = str(self.config.get(
             "auto_start_service", "/auto_mission/start_mapping_cruise"))
+        call_started = time.time()
         resp = self._call_start_service(client, target)
+        # V0.4.1：重试间隔从**阻塞调用返回之后**起算（原实现用调用前入参 now +
+        # interval，而一次超时等待就 5s，把 due 远远甩在过去 ⇒ 重试退化成 5.2s
+        # 连打 30 次≈157s 烧光整轮，2026-12-16 现场）。elapsed 用墙钟实测，
+        # 保持单测可注入 now 的确定性。
+        call_elapsed = max(0.0, time.time() - call_started)
         if resp is not None and bool(getattr(resp, "success", False)):
             message = str(getattr(resp, "message", "") or "")
             with self._arm_lock:
@@ -1483,7 +1507,7 @@ class SilBridgeAgent:
             0.2, float(self.config.get("auto_start_retry_interval_s", 1.0) or 0.0))
         with self._arm_lock:
             if self._arm_target_sim == target:
-                self._arm_due_ts = now + retry_interval
+                self._arm_due_ts = now + call_elapsed + retry_interval
         if resp is None:
             reason = "服务未就绪/应答超时"
         else:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hunter_sil_up.sh — 真 SIL 联调编排（V0.3.9）
+# hunter_sil_up.sh — 真 SIL 联调编排（V0.4.1）
 #
 # 解决的现场问题（2026-12-07 三轮联调的收口）
 # ---------------------------------------------------------------
@@ -65,6 +65,11 @@
 #   新场景出现后自动实名接入）；主循环监听新「SIL 会话开始：」锚点自动执行巡航+校验；
 #   会话 boot 后桥接 auto_start_cruise 自行调 start_mapping_cruise（脚本兜底不双发）。
 #   无会话每 30s 打印待命心跳；`--wait-round` 保留显式等当轮兼容，`--no-wait-round` 保留兼容。
+#   V0.4.1 修 ③/③a 的**全日志 grep 假阳性**（2026-12-16 现场）：V0.3.9 的两处判据
+#   从首轮起恒真——`grep -q "自动巡航已启动"`（全日志）命中 auto_mission 旧行 ⇒
+#   bridge_armed=1，兜底 `ros2 service call` 从未执行；`grep -m1`（全日志）让 ③a
+#   永远回显首轮旧行。本版把 ③/③a/⑤b 的判据限定在**当轮日志切片**（自最后一个
+#   `SIL 会话开始：sim_id=<当轮>` 锚点起）；bridge_armed 只认当轮 `sim_id=` 成功行。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -758,8 +763,21 @@ arm_and_verify() {
   local sim_id map_id armed=0 bridge_armed=0 i=1 out svc_rc died_line started_line
   local node_speed="" file_speed="" want_speed="" TEMPLATE_YAML=""
   local cand pkg_prefix fix_list f expr hz_out bs
+  local round_log="" rnd_ln=""
   sim_id="$(printf '%s' "$sim_line" | sed -n 's/.*sim_id=\([^[:space:]]*\).*/\1/p')"
   map_id="$(printf '%s' "$sim_line" | sed -n 's/.*[[:space:]]map=\([^[:space:]]*\).*/\1/p')"
+
+  # 当轮日志切片（V0.4.1）：自最后一个「SIL 会话开始：sim_id=<当轮>」起。
+  #   ⚠ 不可再对整份 $LOG_FILE 做 ③/③a/⑤b 的 grep：长驻脚本跨多轮，旧轮的
+  #   `自动巡航已启动` / `SIL 自动巡航…成功` 行会让判据恒真（2026-12-16 现场：
+  #   桥接客户端 120/120 超时，脚本却每轮打印「③ 巡航已发起（桥接自动巡航）」）。
+  round_log="${TMPDIR:-/tmp}/hunter_sil_round.$$.log"
+  : >"$round_log"
+  rnd_ln="$(grep -nF "SIL 会话开始：sim_id=${sim_id}" "$LOG_FILE" 2>/dev/null \
+    | tail -n 1 | cut -d: -f1)"
+  if [ -n "${rnd_ln:-}" ]; then
+    tail -n +"$rnd_ln" "$LOG_FILE" >"$round_log" 2>/dev/null || : >"$round_log"
+  fi
 
   # ---- ③ 自动发起巡航（把仿真端的 30s 首帧控制窗口从人工时机中解耦）----
   if [ "$do_arm" -eq 1 ]; then
@@ -769,13 +787,15 @@ arm_and_verify() {
     #   「SIL 自动巡航已排队」/「SIL 自动巡航：调用 … 成功」）。先等它落地，成功则
     #   不重复调用，避免双发 start；未开启或失败时由脚本兜底重试。
     bridge_armed=0
-    if grep -qE "SIL 自动巡航已排队|SIL 自动巡航：调用 .* 成功" "$LOG_FILE" 2>/dev/null; then
+    # V0.4.1：判据只认**当轮切片**里桥接自己打的排队/成功行，且成功行必须带当轮
+    #   sim_id。原 `grep -q "自动巡航已启动"`（auto_mission 的输出）分支已删——
+    #   它让 bridge_armed 恒 1，兜底 ros2 service call 从未执行（2026-12-16 现场）。
+    if grep -qE "SIL 自动巡航已排队|SIL 自动巡航：调用 .* 成功" "$round_log" 2>/dev/null; then
       for _ in $(seq 1 16); do
-        if grep -E "SIL 自动巡航：调用 .* 成功" "$LOG_FILE" 2>/dev/null | tail -n 1 \
+        if grep -E "SIL 自动巡航：调用 .* 成功" "$round_log" 2>/dev/null | tail -n 1 \
             | grep -q "sim_id=${sim_id}"; then
           bridge_armed=1; break
         fi
-        grep -q "自动巡航已启动" "$LOG_FILE" 2>/dev/null && { bridge_armed=1; break; }
         sleep 0.5
       done
     fi
@@ -834,7 +854,8 @@ arm_and_verify() {
 if [ "$do_arm" -eq 1 ]; then
   started_line=""
   for _ in $(seq 1 10); do
-    started_line="$(grep -m1 '自动巡航已启动' "$LOG_FILE" 2>/dev/null || true)"
+    # V0.4.1：取当轮切片里的**最后一条**（原 `grep -m1` 对全日志取首条 = 首轮旧行）
+    started_line="$(grep '自动巡航已启动' "$round_log" 2>/dev/null | tail -n 1 || true)"
     [ -n "$started_line" ] && break
     sleep 0.5
   done
@@ -936,7 +957,7 @@ if [ "$do_arm" -eq 1 ] && [ -n "${node_speed:-}" ]; then
       >/dev/null 2>&1 || warn "     重发失败（服务 10s 无响应，按 ④ 的 a)/d) 两项查）"
     for _ in $(seq 1 8); do
       sleep 0.5
-      node_speed="$(grep '自动巡航已启动' "$LOG_FILE" 2>/dev/null | tail -n 1 \
+      node_speed="$(grep '自动巡航已启动' "$round_log" 2>/dev/null | tail -n 1 \
         | sed -n 's/.*直行速度上限 \([0-9.][0-9.]*\) m\/s.*/\1/p')"
       [ -n "$node_speed" ] && [ -n "$file_speed" ] && num_eq "$node_speed" "$file_speed" && break
     done
@@ -953,6 +974,7 @@ fi
   gate6_link_check "起栈后首判"
   # ---- ⑦ 车端数据处理明细：此时通常只有 1 个窗口，属正常（V0.3.6）----
   gate7_data_check "起栈后首判"
+  rm -f "$round_log" 2>/dev/null || true
 }
 
 log "════ 编排完成：栈由本脚本托管（日志见 $LOG_FILE，Ctrl+C 优雅退出）════"

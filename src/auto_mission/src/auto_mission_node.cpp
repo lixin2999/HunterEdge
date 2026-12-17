@@ -1107,6 +1107,11 @@ void AutoMissionNode::startCruiseCallback(
   }
 
   // 热重载航点（waypoint_recorder 边建图边写入 yaml）
+  // V0.4.1 幂等：重复调用（桥接重试 / 脚本重发）时，若已在巡航且航点内容未变，
+  //   不得把进度打回航点 0 / 清障碍等待（2026-12-16 现场：桥接 5.2s 一次重复
+  //   start 成功，把车每 5.2s 拽回起点）；航点变了（换地图 / 重录）才从头来。
+  const bool was_active = cruise_active_;
+  const std::vector<Waypoint> prev_waypoints = waypoints_;
   std::string msg;
   if (!reloadWaypointsFromFile(msg)) {
     resp->success = false;
@@ -1127,12 +1132,29 @@ void AutoMissionNode::startCruiseCallback(
     }
   }
 
-  current_wp_idx_ = 0;
-  cruise_obstacle_wait_ = false;
+  bool same_waypoints = was_active && prev_waypoints.size() == waypoints_.size();
+  if (same_waypoints) {
+    for (size_t i = 0; i < waypoints_.size(); ++i) {
+      if (prev_waypoints[i].x != waypoints_[i].x ||
+          prev_waypoints[i].y != waypoints_[i].y ||
+          prev_waypoints[i].yaw != waypoints_[i].yaw)
+      {
+        same_waypoints = false;
+        break;
+      }
+    }
+  }
+  if (!same_waypoints) {
+    current_wp_idx_ = 0;
+    cruise_obstacle_wait_ = false;
+  }
   cruise_active_ = true;
   std::ostringstream oss;
   oss << "自动巡航已启动，共 " << waypoints_.size() << " 个航点，"
       << "直行速度上限 " << cruise_max_speed_ << " m/s";
+  if (was_active && same_waypoints) {
+    oss << "（已在巡航且航点未变：保持当前进度，当前航点 #" << current_wp_idx_ << "）";
+  }
   resp->success = true;
   resp->message = oss.str();
   RCLCPP_INFO(get_logger(), "[巡航] %s", resp->message.c_str());

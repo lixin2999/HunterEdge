@@ -161,6 +161,37 @@ class FakeChassisState:
         self.motor_temperature = []
 
 
+class FakeServiceClient:
+    """假 service client：记录构造入参（含 callback_group），默认服务未就绪。"""
+
+    def __init__(self, srv_type, service_name, **kwargs):
+        self.srv_type = srv_type
+        self.service_name = service_name
+        self.kwargs = kwargs
+
+    def service_is_ready(self):
+        return False
+
+    def call_async(self, request):
+        return None
+
+
+class FakeReentrantCallbackGroup:
+    pass
+
+
+class FakeMutuallyExclusiveCallbackGroup:
+    pass
+
+
+class FakeTriggerService:
+    """假 std_srvs/srv/Trigger 类型。"""
+
+    @staticmethod
+    def Request():
+        return types.SimpleNamespace()
+
+
 class FakePublisher:
     def __init__(self, msg_type, topic, qos):
         self.msg_type, self.topic, self.qos = msg_type, topic, qos
@@ -175,6 +206,7 @@ class FakeNode:
         self.name = name
         self.pubs = []
         self.subs = []
+        self.clients = []
         self.destroyed = False
         # V0.3.7：/cmd_vel 发布者数改走 Node.count_publishers()（原 get_publisher_count 不可用）
         self.publisher_counts = {}
@@ -190,6 +222,11 @@ class FakeNode:
     def create_subscription(self, msg_type, topic, callback, qos):
         self.subs.append((msg_type, topic, callback, qos))
         return self.subs[-1]
+
+    def create_client(self, srv_type, service_name, **kwargs):
+        client = FakeServiceClient(srv_type, service_name, **kwargs)
+        self.clients.append(client)
+        return client
 
     def get_clock(self):
         return FakeClock()
@@ -388,6 +425,9 @@ def _install_fakes() -> None:
             pass                      # 立即返回，测试不起真实 spin
 
     mod("rclpy.executors", MultiThreadedExecutor=_Executor)
+    mod("rclpy.callback_groups",
+        ReentrantCallbackGroup=FakeReentrantCallbackGroup,
+        MutuallyExclusiveCallbackGroup=FakeMutuallyExclusiveCallbackGroup)
 
     pkg("sensor_msgs")
     mod("sensor_msgs.msg", Image=FakeImage, Imu=FakeImu, PointCloud2=FakePointCloud2,
@@ -403,6 +443,9 @@ def _install_fakes() -> None:
     pkg("builtin_interfaces")
     mod("builtin_interfaces.msg", Time=FakeTime)
     mod("tf2_ros", TransformBroadcaster=FakeTF)
+    std_srvs_pkg = mod("std_srvs")
+    std_srvs_pkg.__path__ = []
+    std_srvs_pkg.srv = mod("std_srvs.srv", Trigger=FakeTriggerService)
     ck = mod("confluent_kafka", Consumer=FakeConsumer, Producer=FakeProducer)
     ck.__path__ = []                       # 让 confluent_kafka.admin 可被导入
     ck.admin = mod("confluent_kafka.admin", AdminClient=FakeAdminClient)
@@ -789,9 +832,24 @@ def test_stamp_wall_clock_fallback_when_sim_time_disabled() -> None:
     assert agent.publishers["chassis"].published[0].header.stamp is CLOCK_STAMP
 
 
-def test_stamp_uses_envelope_sim_ts_by_default() -> None:
-    """V0.2.0 统一时钟契约：默认 use_sim_time=True，stamp 用信封 sim_ts。"""
+def test_default_config_uses_wall_clock_stamp() -> None:
+    """V0.4.1 回归守卫：默认 use_sim_time=False，stamp 用墙钟。
+
+    2026-12-16 现场：默认切 sim_ts 而全栈其余节点是墙钟 → sensor_fusion
+    用 now()(墙钟) 减 sim 秒戳恒超时 → /perception/fused_objects 零发布。
+    只有仿真端发布 /clock 且全链路 use_sim_time=true 时才可切 sim_ts。
+    """
+    assert mod.DEFAULT_CONFIG["use_sim_time"] is False
     agent = _agent()
+    _boot(agent)
+    _feed(agent, "ego_state", _ego_payload())
+    assert agent.publishers["odom"].published[0].header.stamp is CLOCK_STAMP
+    assert agent.publishers["chassis"].published[0].header.stamp is CLOCK_STAMP
+
+
+def test_stamp_uses_envelope_sim_ts_when_sim_time_enabled() -> None:
+    """显式开启 use_sim_time=True 时 stamp 用信封 sim_ts。"""
+    agent = _agent(use_sim_time=True)
     _boot(agent)
     _feed(agent, "ego_state", _ego_payload())
     odom_stamp = agent.publishers["odom"].published[0].header.stamp
@@ -802,7 +860,7 @@ def test_stamp_uses_envelope_sim_ts_by_default() -> None:
 
 def test_stamp_sim_ts_nanosec_rounding_carry() -> None:
     """浮点舍入使 nanosec 达到 1e9 时必须进位到秒，不得越界。"""
-    agent = _agent()
+    agent = _agent(use_sim_time=True)
     _boot(agent)
     agent.on_message(_env("ego_state", _ego_payload(), sim_ts=3.9999999999), TOPIC)
     stamp = agent.publishers["odom"].published[0].header.stamp
@@ -810,8 +868,8 @@ def test_stamp_sim_ts_nanosec_rounding_carry() -> None:
 
 
 def test_stamp_falls_back_to_wall_clock_without_sim_ts() -> None:
-    """旧版仿真端信封无 sim_ts → 自动回退墙钟，不得抛异常。"""
-    agent = _agent()
+    """旧版仿真端信封无 sim_ts → 即使开启 sim_time 也回退墙钟，不得抛异常。"""
+    agent = _agent(use_sim_time=True)
     _boot(agent)
     raw = json.dumps({"stream": "ego_state", "wall_ts_ns": 1760313600000000000,
                       "seq": 2, "meta": {},
@@ -2017,6 +2075,64 @@ def test_auto_cruise_exhausted_retries_clears_target(caplog) -> None:
     assert "服务未就绪/应答超时" in text
     assert "连续 2 次未能调用 /auto_mission/start_mapping_cruise" in text
     assert "车端链路仍在线" in text
+
+
+def test_cruise_client_uses_reentrant_callback_group() -> None:
+    """V0.4.1：巡航 client 必须挂独立 ReentrantCallbackGroup，与 /cmd_vel 默认组隔离。
+
+    2026-12-16 现场：长驻进程 call_async 连续 120 次 5s 无应答（服务端均已执行），
+    同写法短命 probe 0.05s 成功——隔离回调组避免同组竞争吞掉应答回程。
+    """
+    agent = _agent(auto_start_cruise=True)
+    assert agent._cruise_client is not None
+    assert agent.ros_node.clients[-1] is agent._cruise_client
+    client = agent._cruise_client
+    assert client.service_name == "/auto_mission/start_mapping_cruise"
+    assert isinstance(client.kwargs.get("callback_group"), FakeReentrantCallbackGroup)
+
+
+def test_auto_cruise_retry_due_counts_blocking_call_elapsed() -> None:
+    """V0.4.1：重试间隔从阻塞调用返回之后起算，一次超时不得把 due 甩在过去。"""
+    agent = _agent(auto_start_cruise=True, auto_start_delay_s=0.0,
+                   auto_start_retries=2, auto_start_retry_interval_s=1.0,
+                   auto_start_service_timeout_s=0.5)
+
+    class _PendingFuture:
+        def done(self):
+            return False
+
+        def result(self):
+            return None
+
+    class _SlowClient:
+        def __init__(self):
+            self.calls = 0
+
+        def service_is_ready(self):
+            return True
+
+        def call_async(self, request):
+            self.calls += 1
+            time.sleep(0.3)          # 模拟阻塞：等待应答
+            return _PendingFuture()  # 永不完成 → 走 timeout
+
+    client = _SlowClient()
+    agent._cruise_srv_type = types.SimpleNamespace(Request=lambda: object())
+    agent._cruise_client = client
+    _boot(agent)
+    t0 = time.time()
+    assert agent._tick_auto_start(t0 + 1.0) is False
+    assert client.calls == 1
+    # 超时 0.5s + 重试间隔 1.0s 都从返回后起算：due 至少 = 入参 now + 0.5 + 1.0
+    due = agent._arm_due_ts
+    assert due >= t0 + 1.0 + 0.5 + 1.0
+    # 旧实现（now + interval）会在 t0 + 2.0 之前就再次开打；新实现必须压住
+    assert agent._tick_auto_start(t0 + 2.0) is False
+    assert client.calls == 1
+    # 到达 due 才重试（第 2/2 次耗尽重试）
+    assert agent._tick_auto_start(due + 0.01) is False
+    assert client.calls == 2
+    assert agent._arm_target_sim == ""
 
 
 def test_standby_heartbeat_and_health_fields(caplog) -> None:
