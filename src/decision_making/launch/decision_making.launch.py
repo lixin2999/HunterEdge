@@ -26,6 +26,9 @@ def generate_launch_description():
                               description='远程指令失效判定（秒）'),
         DeclareLaunchArgument('mode_confirm_ticks', default_value='3',
                               description='退出紧急模式需连续一致的仲裁拍数（10Hz）；0=关闭去抖'),
+        # V0.5.0 E-A：由 hunter_sil.launch.py 按 sil_clock_source 注入
+        DeclareLaunchArgument('use_sim_time', default_value='false',
+                              description='使用 /clock 仿真时钟'),
     ]
 
     decision_making_node = Node(
@@ -42,6 +45,8 @@ def generate_launch_description():
                     LaunchConfiguration('remote_timeout'), value_type=float),
                 'mode_confirm_ticks': ParameterValue(
                     LaunchConfiguration('mode_confirm_ticks'), value_type=int),
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool),
             },
         ],
     )

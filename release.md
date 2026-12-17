@@ -7907,6 +7907,245 @@ sudo systemctl start hunter-edge
 
 
 
+## V0.5.0（Date：2026-12-17）
+
+**主题：SIL 三端闭环阶段 2（车端侧）——E-A `sil_clock_source` 双档与 `/clock` 中继 + 下游 `use_sim_time` 统一注入；E-B 控制帧 `quality` 链路质量遥测（配套 HunterCore V1.30.0 / HunterSim V3.12.0）**
+
+### 一、背景与定性（方案 §5 阶段 2 / §4.1 E-A、E-B）
+
+- **时钟纪律两档**：V0.4.1 默认墙钟只解决了「仿真经过秒戳 vs 墙钟下游」割裂，但全链路按仿真时钟对账时仍无可切换的闭环（仿真端无 `/clock` 发布、下游无法同步）。V0.5.0 新增 `sil_clock_source: sim|wall`（**默认 `wall`，与 V0.4.1 逐字一致**）：`wall` 档桥接 stamp 墙钟、不发布 `/clock`、不注 `use_sim_time`；`sim` 档桥接按上行信封 `sim_ts` 以 20Hz 在 `/clock` 中继发布仿真时钟，并由 `hunter_sil.launch.py` 统一给下游注入 `use_sim_time:=true`（桥接 stamp 等价用信封 `sim_ts`）。**只改 YAML 不切下游**（仍是 V0.4.1 事故根因），必须整条 launch 切换。
+- **链路质量遥测**：控制回传帧（`carla.*.edge_control`）新增可选 `quality` 对象，对齐 HunterCore V1.30.0 `carla_edge_control.schema.json`（`additionalProperties=false`）：`{recv:{stream:{recv,drop,seq_gaps}}, last_sim_ts, clock_stalled_ms}`，五流 `lidar/rgb/depth/imu/ego_state`，正常帧与 stop 零速帧均带，缺省不写键（兼容旧消费端与旧键集测试）。
+- **契约缺口修复**：HunterSim 传感器信封 `step_id` 位于 `meta.step_id`，车端入帧优先顶层、缺省回退 `envelope_step_id(meta)`；`SimClockRelay` 输入时间只升不降，跨机抖动不致时钟倒退。
+
+### 二、变更清单
+
+**A. sil_bridge_agent（E-A + E-B）**
+
+| 文件 | 变更 |
+| --- | --- |
+| `sil_bridge_agent.py` | ① `DEFAULT_CONFIG` 新增 `sil_clock_source: "wall"`、`clock_topic: "/clock"`；新增 `clock_source` property（仅 `"sim"` 生效，其余归一为 `wall`）；② sim 档在 `init_ros` 建 `/clock` 发布器（`rosgraph_msgs/Clock`，BEST_EFFORT+KEEP_LAST depth 1；`rosgraph_msgs` 缺失时 WARN 降级、仅关 `/clock` 不改 stamp）；③ 新增 `_publish_sim_clock` 与 20Hz `sil-clock` 线程，取 `SimClockRelay.poll()` 单调 stamp、会话未 active 不发、停滞超 `watchdog_ms` 停发；④ 入帧/会话切换重置时钟状态，限频丢弃与解码失败计入质量计数；⑤ `load_config` 支持环境变量 `HUNTER_SIL_CLOCK_SOURCE` 覆盖 YAML；`use_sim_time` 或 sim 档且信封带 `sim_ts` 时 stamp 用信封时基 |
+| `session.py` | 新增 `SimClockRelay`（sim_ts 差值驱动、单调不倒退、停滞 watchdog 停发、`watchdog_ms<=0` 关闭停滞检查、会话 reset、`_last_input` 只升不降）；`SessionState` 新增 `quality_snapshot(now)`（五流 `recv/drop/seq_gaps`、`last_sim_ts`、`clock_stalled_ms`=历史最大推进间隔与当前未推进时长取大，round 1 位小数）与会话切换计数清零；`pop_control` 带 `quality`；`QUALITY_STREAMS` 常量 |
+| `codec.py` | 新增 `envelope_seq`（从信封取序号，非法返回 None）；`build_control_frame(..., quality=None)` 缺省不写任何新键（旧键集不变），传入则写 `quality` 对象 |
+| `config/sil_bridge_params.yaml` | 头部版本/配套 HunterSim V3.12.0；新增 `sil_clock_source: "wall"`、`clock_topic: "/clock"`（含双档说明与切档纪律注释） |
+| `launch/sil_bridge.launch.py` | 新增 `clock_source` 参数（默认空串沿用 YAML），经 `additional_env` 注入 `HUNTER_SIL_CLOCK_SOURCE`；空串不覆盖 YAML |
+
+**B. launch 时钟注入（V0.5.0 `sil_clock_source:=sim` 整条切换）**
+
+- `hunter_bringup/launch/hunter_sil.launch.py`：模块 docstring 补双档说明；新增 `DeclareLaunchArgument('sil_clock_source', default_value='wall', choices=['wall','sim'])`；改为 `OpaqueFunction _launch_stack` 统一装配，sim 档打 `LogInfo` 时钟纪律横幅，并把 `use_sim_time` 以字面量 `'true'/'false'` 传给各子栈（避开空 launch 作用域）；sim 档 cloud_to_scan/auto_mission 等用字面量布尔注入。
+- 子栈与节点统一声明并接收 `use_sim_time`（`ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)`）：`perception.launch.py`、`decision_making.launch.py`、`hunter_bringup/launch/data_agent.launch.py`、`data_agent/launch/data_agent.launch.py`、`command_agent.launch.py`、`health_monitor.launch.py`、`description.launch.py`。各节点默认 `use_sim_time=false`（wall 档行为不变）。
+
+**C. 单测**
+
+- 新建 `sil_bridge_agent/test/test_v050_clock_quality.py`（纯逻辑）：`SimClockRelay` 空闲/推进/抖动不倒退/watchdog 停发与恢复/`watchdog_ms=0`/reset；`envelope_seq` 合法与非法；`build_control_frame` 无 quality 保旧键集 / 带 quality 写入；`quality_snapshot` 默认符合 schema / `recv`/`drop` 计数 / `seq_gaps` 缺口累加 / `clock_stalled_ms` 历史最大与当前取大 / 会话切换清零 / `pop_control` 携带 quality；stop 零速帧带 quality。
+- `test_sil_bridge_node.py`：新增 `FakeClockMsg` 与 `rosgraph_msgs.msg` 假模块注入；节点级 `/clock` 发布（QoS BEST_EFFORT depth1、会话前不发、sim_ts 推进发、乱序不倒退、停滞停发）；wall 档无 publisher；sim 档 stamp 用 `sim_ts`；`meta.step_id` 回退；quality 键集与限频 drop / 解码失败 drop 计数。
+
+### 三、验证
+
+- 本机：`py -3.12 -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **217 passed**（V0.4.1 基线 195 + 22 新增，全绿）；涉及 Python 文件 `py_compile` 全通过；`hunter_bringup/test` 4 passed、`vil_guard` 43 passed、`vehicle_ingest` 1 passed。
+- ⚠ 本机未做（Windows 无 ROS2/colcon）：launch 参数传递实测；`/clock` 实机发布与 sim 档全链路时钟贯通；`sil_bridge.launch.py` 的 `additional_env` 经 LaunchConfiguration 实跑；`hunter_kafka/test` 为环境存量 collection error。
+
+### 四、未闭环
+
+1. **车端 colcon/ROS2 实机验证**：`ros2 launch hunter_bringup hunter_sil.launch.py sil_clock_source:=sim` —— 验收 `ros2 topic hz /clock` ≈20Hz（BEST_EFFORT depth1）、下游节点 `use_sim_time` 生效且 stamp 与 `/clock` 同仿真时基、上行断流超 `watchdog_ms` 时 `/clock` 停发；默认 `wall` 档行为与 V0.4.1 一致。
+2. **仿真端 S-B1/S-B2（HunterSim V3.12.0）**：`EDGE_LINK_FRAME_BARRIER` 帧屏障与 INVALID 三态判定需与车端 `quality` 联合实跑确认。
+3. **平台端 C-B1/C-B2（HunterCore V1.30.0）**：契约 `quality_flags`/`verdict`/`invalid_reasons` 消费端联动验证。
+
+### 五、实机部署步骤（V0.5.0 上车 runbook）
+
+> 适用：已部署 V0.4.1 的实车（Jetson `~/HunterEdge` 工作空间，`hunter-edge.service` 常驻 nav 模式）。本版**无任何 C++ 改动**：只改 `sil_bridge_agent`（纯 Python）与 `hunter_bringup` / `decision_making` / `command_agent` / `data_agent` / `health_monitor` 五个包的 launch 文件（新增 `use_sim_time` 声明，**默认 `false`**）。**实车 nav 模式行为与 V0.4.1 逐字一致**（新参数默认值即旧行为）；本版新功能（`sil_clock_source=sim` 双档时钟 + `/clock` 中继 + 控制帧 `quality`）**只在 SIL 联调启用**，实车严禁带 SIL launch / `sil-bridge.service` 上路。上车分两段：步骤 0~6 实车 nav 回归，步骤 7 同一工作空间 SIL 双档联调验收，步骤 8 收尾恢复实车，步骤 9 回滚。⚠ 本节为 2026-12-17 待执行 runbook：判据未实机跑过不得标「已验证」，执行后逐项回填「实测」行。
+
+**步骤 0·上线顺序与前置核对（任一不过即停）**
+
+| # | 核对项 | 命令 / 判据 |
+|---|---|---|
+| ① | **平台/仿真端先行** | HunterCore ≥ V1.30.0（`carla_edge_control.schema.json` 已登记可选 `quality` 对象）；仿真端 HunterSim ≥ V3.12.0（消费 `quality`、`EDGE_LINK_FRAME_BARRIER`）。V0.5.0 桥接在会话 active 期控制帧（含 stop 零速帧）都会带 `quality` 键，旧版消费端若按严格 schema（`additionalProperties:false` 且未登记 `quality`）会拒收/判无效。先升两端再跑 SIL；实车默认 `wall` 档不发布 `/clock`、不改 stamp |
+| ② | 车辆静止、记录基线 | 车停稳；`systemctl is-active hunter-can hunter-edge` 均 active（若正在 SIL 联调先按步骤 1 停栈）；记录 `git rev-parse --short HEAD` 与 `ros2 topic echo /safety/state --once` 原值供回滚对账 |
+| ③ | 同步代码 | `cd ~/HunterEdge && git pull`；核对新代码已落盘：`grep -n sil_clock_source src/hunter_bringup/launch/hunter_sil.launch.py` 应命中；`git status --short` 无未预期改动 |
+| ④ | 无遗留联调进程/单元 | `pgrep -af sil_bridge_node` 应为空（同一时刻只允许一个 sil_bridge：同组第二个消费者会独吞单分区、后者永久静默空转）；`systemctl list-unit-files \| grep sil-bridge` 若已安装必须为 `disabled` |
+| ⑤ | 无遗留开关注入 | `grep -nE 'HUNTER_SIL_CLOCK_SOURCE\|sil_clock_source\|HUNTER_SIL_EXTRA_ARGS\|use_sim_time' /etc/hunter/agent_env.sh` 应为空或仅注释（实车不得注入 `sil_clock_source:=sim` / `use_sim_time:=true`） |
+
+**步骤 1·停栈**
+
+实车 nav 回归：
+
+```bash
+sudo systemctl stop hunter-edge
+systemctl is-active hunter-edge                # 应为 inactive（TimeoutStopSec=60，等它自然退出，勿 kill -9）
+pgrep -af 'decision_making|data_agent_node'    # 应为空
+```
+
+SIL 联调前（按 `Deployment_Guide.md` §9.4 ①，实车栈与 SIL 栈不得并存）：
+
+```bash
+# 若 hunter_sil_up.sh 在前台运行：Ctrl+C，其 EXIT trap 会收 ros2 launch 与 sil_bridge 子进程
+sudo systemctl stop hunter-edge hunter-can remote-agent
+pgrep -af 'hunter_sil.launch.py|sil_bridge_node|auto_mission_node'   # 应为空；有残留按 V0.2.16 逻辑对其 PID kill -INT（补零速），不退再 kill -TERM
+```
+
+**步骤 2·干净重编受影响包（全 Python/launch，无 C++ 改动）**
+
+```bash
+cd ~/HunterEdge
+source /opt/ros/humble/setup.bash
+rm -rf build/sil_bridge_agent install/sil_bridge_agent \
+       build/hunter_bringup install/hunter_bringup \
+       build/decision_making install/decision_making \
+       build/command_agent install/command_agent \
+       build/health_monitor install/health_monitor \
+       build/data_agent install/data_agent
+colcon build --symlink-install --packages-select \
+  sil_bridge_agent hunter_bringup decision_making command_agent data_agent health_monitor
+```
+
+- 判据：六个包全部 `Finished`，无 `Failed`。除 `data_agent` 清目录会连带重编既有 C++（约数十秒量级）外，其余为纯 Python/launch 包，秒级~十余秒完成属正常；**不要**因耗时短判为漏编，以步骤 3 为准。
+- 为什么清目录：launch/config 经 install `share/` 落盘，增量构建可能因 mtime 跳过（防「装的是旧 launch」空编译陷阱）。
+- `hunter_bringup` 必须重编（`hunter_sil.launch.py` 的 `sil_clock_source`、`perception.launch.py`/`description.launch.py`/`data_agent.launch.py` 的 `use_sim_time` 均从 install 侧加载）；`decision_making`/`command_agent`/`data_agent`/`health_monitor` 的 launch 同理；`sil_bridge_agent` 的 `sil_bridge_params.yaml` 与 `sil_bridge.launch.py` 也走 install。
+- **实车 nav 路径未改**：`hunter_autonomous_nav.launch.py` 不传 `use_sim_time`，子 launch 新参数默认 `false`，实车行为零变化。
+
+**步骤 3·新代码入 install 核对（防空编译假成功）**
+
+```bash
+grep -n "sil_clock_source" install/hunter_bringup/share/hunter_bringup/launch/hunter_sil.launch.py | head -3
+grep -n "use_sim_time" install/hunter_bringup/share/hunter_bringup/launch/perception.launch.py | head -3
+grep -n "sil_clock_source" install/sil_bridge_agent/share/sil_bridge_agent/config/sil_bridge_params.yaml | head -3
+grep -n "use_sim_time" install/decision_making/share/decision_making/launch/decision_making.launch.py | head -3
+grep -n "use_sim_time" install/data_agent/share/data_agent/launch/data_agent.launch.py | head -3
+grep -n "use_sim_time" install/command_agent/share/command_agent/launch/command_agent.launch.py | head -3
+grep -n "use_sim_time" install/health_monitor/share/health_monitor/launch/health_monitor.launch.py | head -3
+python3 -m py_compile src/hunter_agents/sil_bridge_agent/sil_bridge_agent/{session,codec,sil_bridge_agent}.py
+```
+
+- 判据：前七条全部命中（任一无输出 = install 侧仍是旧文件，回步骤 2 清目录重编）；`py_compile` 无输出、rc=0。
+
+**步骤 4·单测验收**
+
+```bash
+source /opt/ros/humble/setup.bash
+python3 -m pytest src/hunter_agents/sil_bridge_agent/test -q     # 期望 217 passed
+python3 src/hunter_bringup/test/test_hunter_sil_round_wait.py    # 期望 ROUND_WAIT_OK: 4 tests
+```
+
+- 判据：`sil_bridge_agent` **217 passed**（V0.4.1 基线 195 + 本版 22 条新增：`test_v050_clock_quality.py` 与 `test_sil_bridge_node.py` 新用例）；`hunter_bringup/test` 4 passed。
+- 若车端 Python 环境未装 pytest，可用既有 venv / `pytest-3` 跑同一命令；确无测试环境时以开发机同命令 217 passed 为准并在现场记录注明，**不得跳过不记**。本版无 C++ gtest 新增（`test_virtual_constraint`/`test_safety_segment` 为存量项，不属本版门禁）。
+
+**步骤 5·参数与配置核对**
+
+- 实车 nav：无需新增 `/etc/hunter` 文件；核对 `/etc/hunter/agent_env.sh` 未注入 `use_sim_time` / `HUNTER_SIL_CLOCK_SOURCE` / `HUNTER_SIL_EXTRA_ARGS`（同步骤 0⑤）。
+- SIL 桥接默认值核对：
+
+```bash
+grep -nE 'sil_clock_source|clock_topic|use_sim_time|watchdog_ms' \
+  src/hunter_agents/sil_bridge_agent/config/sil_bridge_params.yaml
+# 期望：sil_clock_source "wall" / clock_topic "/clock" / use_sim_time false / watchdog_ms 500
+```
+
+- **红线**：不得只改 `sil_bridge_params.yaml` 的 `use_sim_time: true` 或只改 `sil_clock_source` 而不切下游（V0.4.1 事故根因）；整条切换只认 launch 的 `sil_clock_source:=sim`（脚本侧经 `HUNTER_SIL_EXTRA_ARGS="sil_clock_source:=sim"` 透传）。launch 经 `HUNTER_SIL_CLOCK_SOURCE` 环境变量覆盖 YAML，故 `/etc/hunter/sil_bridge_params.yaml`（若 `HUNTER_SIL_CONFIG` 自定义）无需改；但手工直接跑 `sil_bridge_node --config` 不经 launch 时无该环境变量，会按 YAML 默认 `wall`。
+- SIL 联调前置：`/etc/hunter/sil_waypoints.yaml` 及其 `.d/` 属主须为运行桥接的用户（否则 boot 装载 Permission denied，沿用 `Deployment_Guide.md` §9.4 约束）。
+
+**步骤 6·实车 nav 回归起栈与判据**
+
+```bash
+sudo systemctl daemon-reload        # 本版未改 unit 文件，可选
+sudo systemctl start hunter-edge
+systemctl is-active hunter-edge     # 应为 active（冷启动 1~3 分钟，TimeoutStartSec=360）
+```
+
+```bash
+source /opt/ros/humble/setup.bash && source ~/HunterEdge/install/setup.bash
+ros2 param get /decision_making use_sim_time     # 期望 False
+ros2 param get /sensor_fusion use_sim_time       # 期望 False
+ros2 param get /data_agent use_sim_time          # 期望 False
+ros2 param get /command_agent use_sim_time       # 期望 False
+ros2 topic info /clock -v                        # 期望 Publisher count: 0（实车不应有 /clock 发布者）
+ros2 topic echo /lidar_points --once --field header.stamp   # 秒数为墙钟 epoch（~1.7e9~1.8e9），非仿真经过秒
+```
+
+- 判据：全部 `use_sim_time=False`（实车默认墙钟，与 V0.4.1 一致）；无 `/clock` 发布者。
+- 回归：`hunter-kafka-check`（退出码 0）、`bash src/hunter_bringup/scripts/hunter_status.sh` 关键节点/话题/资源段与升级前一致；`/safety/state`、`/chassis/state`、`/perception/fused_objects` 频率与升级前一致（本版未碰实车数据链，应零变化）。存量项（`hunter_status.sh` 的 `hunter_ros2 [FAIL]`、`/health [WARN]`、未装 `sqlite3` 等，见 V0.4.0 实测）不作为本版回归判据。
+
+**步骤 7·SIL 双档联调验收（仅联调环境；先确认步骤 0①② 平台/仿真端版本）**
+
+先按 `Deployment_Guide.md` §9.4 起仿真端（CARLA + HunterSim ≥ V3.12.0），再在车端切换时钟档。
+
+7a. **`wall` 档（默认，须逐项回归与 V0.4.1 一致）**：
+
+```bash
+cd ~/HunterEdge && source /opt/ros/humble/setup.bash && source install/setup.bash
+bash src/hunter_bringup/scripts/hunter_sil_up.sh
+```
+
+- launch 日志无 `[时钟纪律] sil_clock_source=sim` 横幅（默认 wall）；
+- `ros2 topic info /clock -v` → `Publisher count: 0`（wall 档不发布 `/clock`）；
+- `ros2 param get /sensor_fusion use_sim_time` → `False`；
+- `ros2 topic echo /lidar_points --once --field header.stamp` 秒数为墙钟 epoch（~1.79e9），非仿真经过秒；
+- 巡航闸门沿用 V0.4.1：脚本 ③~⑦（`SIL 自动巡航：…成功`、`/cmd_vel` 非零、⑥/⑦ 无 ×）通过 ⇒ 证明新增参数默认值未破坏既有链路。
+
+7b. **`sim` 档（本版新功能，整条切换）**：
+
+```bash
+# 先停 7a 的栈并确认无残留（步骤 1 下半），再只加这一个旋钮
+HUNTER_SIL_EXTRA_ARGS="sil_clock_source:=sim" bash src/hunter_bringup/scripts/hunter_sil_up.sh
+# 或手工直接 launch（不经脚本）：
+# ros2 launch hunter_bringup hunter_sil.launch.py sil_clock_source:=sim
+```
+
+判据：
+
+1. 启动日志出现 `[时钟纪律] sil_clock_source=sim：/clock 由 sil_bridge_agent 从上行信封 sim_ts 中继（best-effort 20Hz，信封停滞超 watchdog_ms 停发、单调不倒退）；整栈节点已注入 use_sim_time:=true…`；
+2. `ros2 topic info /clock -v` → `Publisher count: 1`、`Reliability: BEST_EFFORT`、`History: KEEP_LAST (1)`；`ros2 topic hz /clock` ≈ **20 Hz**（会话 active 且上行信封有 `sim_ts` 期间；仿真端尚未上行时无帧属预期，非故障）；
+3. 下游 `use_sim_time:=true` 生效（全部期望 `True`）：`ros2 param get /sensor_fusion use_sim_time`、`/lidar_perception`、`/vision_perception`、`/decision_making`、`/data_agent`、`/command_agent`、`/auto_mission_node`（若开 `/health_monitor` 一并核对）；
+4. **同仿真时基**：`ros2 topic echo /lidar_points --once --field header.stamp` 秒数为仿真经过秒（非 1.7e9 epoch），且与 `ros2 topic echo /clock --once` 的 `clock.sec` 同量级、随仿真推进同步增长；
+5. **断流停发**：仿真端会话 stop 或上行信封停滞 > `watchdog_ms`(0.5s) 后 `/clock` 停发（`ros2 topic hz /clock` 无输出/超时），恢复上行后继续发布且 `clock` 单调不倒退；
+6. **链路跑通**：`ros2 topic hz /cmd_vel` 非零、`/perception/fused_objects` 非零、车辆按航点移动（判据同 7a）。⚠ 若选了 `sim` 而 `/clock` 无发布者，整栈定时器会静默停摆（所有话题静止且无报错），排查首看 `ros2 topic hz /clock`；
+7. **E-B `quality`**：仿真端面板/日志 `control_received > 0` 且控制帧带 `quality` 对象（`recv.lidar/rgb/depth/imu/ego_state` 的 `recv`/`drop`/`seq_gaps`、`last_sim_ts`、`clock_stalled_ms`；正常帧与 stop 零速帧均带）；仿真端/平台按 HunterCore V1.30.0 schema 收帧无 `additionalProperties` 报错、无 DLQ 新增；车端旁证：桥接日志 `SIL 数据｜…` 明细的 `本窗限频丢`/`被拒帧`/解码失败计数与仿真端 `drop` 能对上。
+
+**步骤 8·联调收尾（恢复实车可用状态）**
+
+```bash
+# ① 停 SIL 栈：前台脚本 Ctrl+C（EXIT trap 会收 ros2 launch 与 sil_bridge 子进程）；
+#    手工 launch 也 Ctrl+C；残留按步骤 1 的 PID kill -INT → 再 -TERM
+pgrep -af 'hunter_sil.launch.py|sil_bridge_node|auto_mission_node'   # 应为空
+# ② 若曾以 systemd 形态跑桥接，立即停用并 disable
+systemctl is-active --quiet sil-bridge && sudo systemctl stop sil-bridge
+systemctl is-enabled sil-bridge 2>/dev/null | grep -q enabled && sudo systemctl disable sil-bridge
+# ③ 恢复实车常驻栈（按现场原启用集：hunter-can / hunter-edge，必要时 remote-agent）
+sudo systemctl start hunter-can hunter-edge
+systemctl is-active hunter-can hunter-edge      # 均 active
+```
+
+- 判据：无残留 `sil_bridge_node`（同组第二个消费者会独吞分区、下轮 300s 空转）；`hunter-edge` 恢复 active 且步骤 6 参数判据（`use_sim_time=False`、`/clock` 无发布者）复查通过。
+
+**步骤 9·回滚**
+
+```bash
+sudo systemctl stop hunter-edge
+cd ~/HunterEdge && git log --oneline -3
+# 回退到步骤 0② 记录的基线 commit（或 git revert 本次 V0.5.0 提交，保留历史）
+git checkout <基线 commit>
+rm -rf build/sil_bridge_agent install/sil_bridge_agent build/hunter_bringup install/hunter_bringup \
+       build/decision_making install/decision_making build/command_agent install/command_agent \
+       build/health_monitor install/health_monitor build/data_agent install/data_agent
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-select \
+  sil_bridge_agent hunter_bringup decision_making command_agent data_agent health_monitor
+sudo systemctl start hunter-edge
+```
+
+- 回滚后按步骤 6 复验：`use_sim_time` 全 `False`、`/clock` 无发布者、`hunter-kafka-check` 退出码 0。
+- **仅回退 SIL 时钟档、代码保留 V0.5.0**：无需重编/回滚，SIL 默认档即 `wall`（不传 `HUNTER_SIL_EXTRA_ARGS` / 不加 `sil_clock_source:=sim` 即回到 V0.4.1 行为）。
+- 平台侧已升 HunterCore V1.30.0+ 后，旧车端控制帧不带 `quality`（可选键缺省）仍为合法报文，**无需回滚平台**；仿真端是否随车端回退到旧版，按是否继续使用 sim 档/quality 判定决定（见 §四未闭环 2）。
+
+### 六、文档同步
+
+三册版本头升 **V2.65**（基线 V0.5.0）：
+
+- `README.md`：版本头（V2.65/V0.5.0 + 上一版 V2.64）；§3 模块表 sil_bridge 行补 E-A/E-B；§15.7 改写为双档时钟纪律；§15.8 参数表新增 `sil_clock_source`/`clock_topic` 与 E-B quality 说明块；§15.9 单测 195→217 并补 V0.5.0 判读。
+- `User_Manual.md`：版本头；§6.2 排障表新增【V0.5.0】行；§11.7 第 5 条改写为 V0.5.0 双档时钟纪律（默认 wall / `sil_clock_source:=sim` 整条切换）。
+- `Deployment_Guide.md`：版本头/关联文档/V2.65 变化块；§9.3 参数表补 `use_sim_time` 说明与 `sil_clock_source`/`clock_topic` 两行；§9.4 launch 参数表新增 `sil_clock_source`、补 V0.5.0 双档判读、改写 launch 注记为 `sil_clock_source` 统一注入；§9.7 排障表新增【V0.5.0】行。
+
+
+
+
 
 
 

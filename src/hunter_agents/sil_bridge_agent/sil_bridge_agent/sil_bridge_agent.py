@@ -74,6 +74,7 @@ from .codec import (
     decode_rgb,
     envelope_meta,
     envelope_payload,
+    envelope_seq,
     envelope_sim_ts,
     envelope_step_id,
     flip_lidar_payload,
@@ -82,7 +83,13 @@ from .codec import (
     sim_id_from_topic,
     topic_age_s,
 )
-from .session import STREAM_LOG_PREFIX, SessionState, StreamRateLimiter, StreamTelemetry
+from .session import (
+    STREAM_LOG_PREFIX,
+    SessionState,
+    SimClockRelay,
+    StreamRateLimiter,
+    StreamTelemetry,
+)
 
 try:
     import rclpy
@@ -188,6 +195,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     #   （SIL 固定墙钟、链路无 /clock 发布者）。控制回传帧的 sim_ts/step_id 透传
     #   由会话缓存驱动，不受本开关影响。墙钟诊断仍由 wall_ts_ns/sensor_age_ms 承载。
     "use_sim_time": False,
+    # ── 仿真时钟中继（V0.5.0 E-A）──
+    # sil_clock_source=sim：本 Agent 中继 /clock（rosgraph_msgs/Clock，stamp 源于
+    #   上行信封 sim_ts、单调不倒退，sim_ts 停滞超 watchdog_ms 停发），且本端
+    #   ROS stamp 改用 sim_ts；hunter_sil.launch.py 切 sim 档时统一给整栈注入
+    #   use_sim_time:=true（并打印时钟纪律横幅）。
+    # wall（默认，保持 V0.4.1 现场稳定）：墙钟 stamp、不发布 /clock。
+    # ⚠ 禁止单独打开 use_sim_time=true 而下游仍墙钟（2026-12-16 V0.4.0 现场）。
+    "sil_clock_source": "wall",
+    "clock_topic": "/clock",
     "sensor_topic_regex": SENSOR_TOPIC_REGEX,
     "consumer_group": "hunter-sil-bridge",
     # ── Topic 发现与静默自检（V0.2.6 / V0.2.7）──
@@ -322,6 +338,10 @@ class SilBridgeAgent:
             watchdog_ms=int(config.get("watchdog_ms", 500)),
             sim_id_filter=str(config.get("sim_id_filter") or ""),
         )
+        # V0.5.0 E-A：仿真时钟中继（/clock）状态机，与会话时钟缓存同源
+        self.sim_clock = SimClockRelay(watchdog_ms=int(config.get("watchdog_ms", 500)))
+        self._clock_pub: Any = None
+        self._clock_msg_cls: Any = None
         self.limiter = StreamRateLimiter({
             STREAM_LIDAR: float(config.get("lidar_fps", 10.0)),
             STREAM_RGB: float(config.get("rgb_fps", 10.0)),
@@ -453,6 +473,28 @@ class SilBridgeAgent:
         self.publishers["lio_odom"] = self.ros_node.create_publisher(
             Odometry, cfg["lio_odom_topic"], sensor_qos)
 
+        # V0.5.0 E-A：sim 档才建 /clock 发布器（wall 档不发布，避免多发布者）。
+        # QoS：best_effort + keep_last(1)——高频时钟只保最新；rclpy TimeSource /
+        # rclcpp ClockQoS 均以 best_effort 订阅，与仿真端 /clock 语义一致。
+        if self.clock_source == "sim":
+            try:
+                from rosgraph_msgs.msg import Clock  # noqa: PLC0415  惰性导入
+                clock_qos = QoSProfile(
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=1,
+                )
+                self._clock_msg_cls = Clock
+                self._clock_pub = self.ros_node.create_publisher(
+                    Clock, str(cfg.get("clock_topic") or "/clock"), clock_qos)
+                logger.info(
+                    "SIL 时钟源=sim：中继 %s（sim_ts 单调，停滞超 %dms 停发）",
+                    cfg.get("clock_topic") or "/clock",
+                    int(cfg.get("watchdog_ms", 500)))
+            except ImportError:
+                logger.warning(
+                    "rosgraph_msgs 不可用，/clock 中继关闭（sim 档本端 stamp 仍用 sim_ts）")
+
         if HAS_TF2 and cfg.get("publish_tf", True):
             self.tf_broadcaster = TransformBroadcaster(self.ros_node)
         elif cfg.get("publish_tf", True):
@@ -520,10 +562,11 @@ class SilBridgeAgent:
     def _stamp(self) -> Any:
         """ROS 时间戳（V0.2.0 统一时钟契约）。
 
-        **默认墙钟**（``use_sim_time=False``，V0.4.1 起）：SIL 全栈固定墙钟、
+        **默认墙钟**（``sil_clock_source=wall``，V0.4.1 起）：SIL 全栈固定墙钟、
         链路无 /clock 发布者（hunter_sil.launch.py「时钟纪律」）。只有显式
-        ``use_sim_time=True`` 且当前帧携带 sim_ts 时才用仿真时钟构造 stamp
-        （前置条件：仿真端发布 /clock 且全链路各节点 use_sim_time=true）。
+        ``use_sim_time=True`` 或 ``sil_clock_source=sim``（V0.5.0 时钟中继档）
+        且当前帧携带 sim_ts 时才用仿真时钟构造 stamp（前置条件：本端发布
+        /clock 且全链路各节点 use_sim_time=true，由 hunter_sil.launch.py 统一注入）。
 
         ⚠ 2026-12-16 现场教训（V0.4.0 回归）：只把本端切成 sim_ts、下游仍墙钟
         时，sensor_fusion 用 ``this->now()``（墙钟 epoch）减消息 sim 秒戳恒超时
@@ -532,7 +575,8 @@ class SilBridgeAgent:
         仿真时刻与墙钟的对照另经 ``wall_ts_ns``/``sim_ts`` 在链路诊断里透出。
         """
         sim_ts = self._frame_sim_ts
-        if bool(self.config.get("use_sim_time", False)) and sim_ts is not None:
+        if (self.clock_source == "sim"
+                or bool(self.config.get("use_sim_time", False))) and sim_ts is not None:
             from builtin_interfaces.msg import Time  # noqa: PLC0415  惰性导入
             sec = int(sim_ts)
             nanosec = int(round((sim_ts - sec) * 1e9))
@@ -541,6 +585,54 @@ class SilBridgeAgent:
                 nanosec -= 1_000_000_000
             return Time(sec=sec, nanosec=max(0, nanosec))
         return self.ros_node.get_clock().now().to_msg()
+
+    @property
+    def clock_source(self) -> str:
+        """SIL 时钟源档位：``sim``（中继 /clock + sim_ts stamp）或 ``wall``（默认）。"""
+        source = str(self.config.get("sil_clock_source") or "wall").strip().lower()
+        return "sim" if source == "sim" else "wall"
+
+    def _publish_sim_clock(self, now: Optional[float] = None) -> bool:
+        """仿真时钟中继（V0.5.0 E-A）：把会话缓存 sim_ts 以单调 stamp 发 /clock。
+
+        只在 ``sil_clock_source=sim``、发布器就绪且会话活跃时发布；sim_ts 停滞
+        超 ``watchdog_ms`` 后 :meth:`SimClockRelay.poll` 返回 None → 停发
+        （下游 use_sim_time 节点随之报时钟超时，不拿旧时钟续命）。跨机抖动/
+        乱序由 ``stamp = max(prev, sim_ts)`` 钳位，不产生时间倒退。
+        """
+        pub = self._clock_pub
+        msg_cls = self._clock_msg_cls
+        if pub is None or msg_cls is None or self.clock_source != "sim":
+            return False
+        if not self.session.active:
+            return False
+        stamp = self.sim_clock.poll(now)
+        if stamp is None:
+            return False
+        sec = int(stamp)
+        nanosec = int(round((stamp - sec) * 1e9))
+        if nanosec >= 1_000_000_000:
+            sec += 1
+            nanosec -= 1_000_000_000
+        try:
+            from builtin_interfaces.msg import Time  # noqa: PLC0415  惰性导入
+            msg = msg_cls()
+            msg.clock = Time(sec=sec, nanosec=max(0, nanosec))
+        except Exception as exc:  # noqa: BLE001  /clock 失败不影响传感器链路
+            logger.debug("SIL /clock 构造失败：%s", exc)
+            return False
+        pub.publish(msg)
+        return True
+
+    def clock_loop(self) -> None:
+        """仿真时钟中继线程（V0.5.0 E-A）：sim 档以 20Hz 发布 /clock。"""
+        while self.running:
+            if self.clock_source == "sim":
+                try:
+                    self._publish_sim_clock(time.time())
+                except Exception as exc:  # noqa: BLE001  时钟中继异常不得终止线程
+                    logger.debug("SIL /clock 发布异常：%s", exc)
+            time.sleep(0.05)
 
     # ------------------------------------------------------------------
     # Kafka
@@ -688,6 +780,9 @@ class SilBridgeAgent:
         threading.Thread(target=self.kafka_loop, name="sil-sensor", daemon=True).start()
         threading.Thread(target=self.producer_loop, name="sil-producer", daemon=True).start()
         threading.Thread(target=self.watchdog_loop, name="sil-watchdog", daemon=True).start()
+        # V0.5.0 E-A：sim 时钟档启动 /clock 中继线程（20Hz 发布，wall 档不起）
+        if self.clock_source == "sim":
+            threading.Thread(target=self.clock_loop, name="sil-clock", daemon=True).start()
         # 单独一条发现线程：元数据探针是阻塞的子进程等待（硬截止 timeout+1s），放进
         # 看门狗会把断流判定一起卡住；它同时负责静默自检与「新一轮仿真换了 sim_id」的跟踪。
         # V0.2.12：本线程判出新一轮后**不再触碰 consumer 句柄**——只排队 _pending_topic，
@@ -1541,6 +1636,12 @@ class SilBridgeAgent:
             if phase == "boot":
                 stats = self.session.stats()
                 sim_id = stats["sim_id"]
+                # V0.5.0 E-A：/clock 中继与上行 sim_ts 同源。新一轮会话 sim_ts 从 0
+                #   重新计数，必须先 reset 解除上一轮的单调钳位；同 sim_id 重复 boot
+                #   （仿真端重连重发）在单调钳位下幂等刷新。
+                boot_sim_ts = envelope_sim_ts(envelope)
+                if boot_sim_ts is None:
+                    boot_sim_ts = envelope_sim_ts(envelope_meta(envelope))
                 # 仿真端会重发 boot（重连 / 确保收到）：**同一 sim_id 的重复 boot
                 # 只算一次**——否则每 100ms 一条「会话开始」+ 一次航点装载，日志
                 # 被刷爆且看不出真正的轮次切换（V0.2.6 旧 Topic 回放 2 秒刷了 15 条）。
@@ -1549,6 +1650,7 @@ class SilBridgeAgent:
                     self._sessions_seen += 1
                     self._session_boot_ts = time.time()
                     self._await_new_round = False   # 新一轮已到，不再等
+                    self.sim_clock.reset()
                     logger.info("SIL 会话开始：sim_id=%s scene=%s map=%s watchdog=%dms",
                                 sim_id, stats["scene_id"], stats["map_id"],
                                 stats["watchdog_ms"])
@@ -1560,6 +1662,8 @@ class SilBridgeAgent:
                     self._last_ego = None
                     self._apply_map_waypoints(stats["map_id"])
                     self._schedule_auto_start(sim_id)
+                if boot_sim_ts is not None:
+                    self.sim_clock.note_sim_ts(boot_sim_ts)
             elif phase == "stop":
                 self._boot_logged_sim = ""       # 同一实例重连时重新报「会话开始」
                 logger.info("SIL 会话结束：sim_id=%s（补一帧零速后停发）", self.session.sim_id)
@@ -1585,16 +1689,27 @@ class SilBridgeAgent:
         # 断流的检测/告警/事件上报由 watchdog_loop 低频负责。
         # V0.3.7：提到限频**之前**——被限频丢掉的帧同样证明链路还在来数据；放在限频后
         #   会让突发流（多数帧被丢）的 sensor age 失真，甚至误判注入断流。
+        # V0.5.0：HunterSim 的同步步号打在 meta.step_id（顶层信封严格只有
+        #   {stream,sim_ts,wall_ts_ns,seq,meta,payload_b64}），单读顶层会恒 None
+        #   → 控制回传 step_id 缺失 → 仿真端帧屏障（S-B1）误判 barrier_miss。
+        step_id = envelope_step_id(envelope)
+        if step_id is None:
+            step_id = envelope_step_id(meta)
+        frame_sim_ts = self._frame_sim_ts   # V0.5.0 E-A：_frame_sim_ts 与 sim_clock 同源
         self.session.note_sensor(
             stream, now,
-            sim_ts=envelope_sim_ts(envelope), step_id=envelope_step_id(envelope),
+            sim_ts=frame_sim_ts, step_id=step_id, seq=envelope_seq(envelope),
         )
+        if frame_sim_ts is not None:
+            self.sim_clock.note_sim_ts(frame_sim_ts, now=now)
         # V0.3.7：限频用**帧自身时间戳**而不是处理时刻。consumer.poll(0.2) 逐条吐出同一
         #   fetch 批的积压消息，连续处理的时间差是微秒级；用处理时刻会把 14.9Hz 的
         #   ego_state 砍到 6.1Hz（现场 10s 窗口：收 61 + 限频丢 88 ⇒ 59% 误丢，配置 20fps）。
         #   帧时间戳缺失（伪造消息/旧版无时间戳）才回退处理时刻。
         lim_ts = float(frame_ts) if frame_ts and frame_ts > 0.0 else now
         if not self.limiter.allow(stream, lim_ts):
+            # V0.5.0 E-B：限频丢弃计入车端质量快照（quality.recv.<stream>.drop）
+            self.session.note_drop(stream)
             return
         # V0.3.6：准入通过 → 记一帧「到达」，与随后的「发布」凑成一条完整流水，
         #   二者之差就是「解码失败/尺寸不符」被丢的量。
@@ -1628,6 +1743,8 @@ class SilBridgeAgent:
         可变细节（尺寸/字节数）走 ``detail`` 只进告警文本。
         """
         self.telemetry.note_drop(stream, reason)
+        # V0.5.0 E-B：解码/装配失败同样计入车端质量快照（quality.recv.<stream>.drop）
+        self.session.note_drop(stream)
         interval = float(self.config.get("decode_warn_interval_s", 10.0) or 0.0)
         now = time.time()
         if interval > 0.0 and now - self._decode_warn_ts.get(stream, 0.0) < interval:
@@ -1994,9 +2111,9 @@ class SilBridgeAgent:
         # 三个循环会瞬间退出（V0.2.6 回归点，test_init_kafka_sets_running_before_workers
         # 守着它）。
         logger.info(
-            "SIL Bridge Agent 启动：vehicle_id=%s watchdog=%dms（常驻待命：随时接收仿真端"
-            "下发的场景，不设超时等待，等待 session boot 帧）",
-            self.vehicle_id, self.config.get("watchdog_ms", 500))
+            "SIL Bridge Agent 启动：vehicle_id=%s watchdog=%dms sil_clock_source=%s（常驻待命："
+            "随时接收仿真端下发的场景，不设超时等待，等待 session boot 帧）",
+            self.vehicle_id, self.config.get("watchdog_ms", 500), self.clock_source)
         try:
             while self.running:
                 time.sleep(0.5)
@@ -2046,7 +2163,12 @@ class SilBridgeAgent:
 
 
 def load_config(path: Optional[str]) -> Dict[str, Any]:
-    """YAML 覆盖内置默认值；支持 ``sil_bridge_agent: ros__parameters:`` 或扁平结构。"""
+    """YAML 覆盖内置默认值；支持 ``sil_bridge_agent: ros__parameters:`` 或扁平结构。
+
+    V0.5.0：环境变量 ``HUNTER_SIL_CLOCK_SOURCE``（sim|wall）优先于 YAML——
+    hunter_sil.launch.py 的 ``sil_clock_source:=sim`` 经 sil_bridge.launch.py
+    注入，无需改写 /etc 下的 YAML。
+    """
     cfg = dict(DEFAULT_CONFIG)
     cfg["kafka_properties"] = os.environ.get("HUNTER_KAFKA_PROPERTIES", cfg["kafka_properties"])
     if path and os.path.isfile(path) and HAS_YAML:
@@ -2057,6 +2179,9 @@ def load_config(path: Optional[str]) -> Dict[str, Any]:
         logger.info("已加载配置：%s", path)
     elif path:
         logger.warning("配置文件不可用（缺文件或缺 PyYAML），使用内置默认值：%s", path)
+    env_clock = os.environ.get("HUNTER_SIL_CLOCK_SOURCE", "").strip().lower()
+    if env_clock in ("sim", "wall"):
+        cfg["sil_clock_source"] = env_clock
     return cfg
 
 

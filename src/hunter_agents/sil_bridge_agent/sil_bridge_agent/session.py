@@ -21,9 +21,10 @@ r"""SIL 会话状态机：sim_id 绑定、传感器断流看门狗、控制回�
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .codec import (
     build_control_frame,
@@ -53,6 +54,106 @@ STREAM_LABELS: Dict[str, str] = {
 
 #: 明细行必须携带的稳定前缀（hunter_sil_up.sh 的 ⑦ 闸门按它切块）。
 STREAM_LOG_PREFIX = "SIL 数据｜"
+
+#: V0.5.0 E-B：质量快照默认覆盖的上行流（顺序与仿真端 data_quality 一致；
+#: 未收到的流以 0 计，出现过的其它流也会并入 recv）。
+QUALITY_STREAMS = ("lidar", "rgb", "depth", "imu", "ego_state")
+
+#: 仿真时钟“推进”的浮点容差（相邻 sim_ts 差值需大于此值才算前进）。
+_CLOCK_ADVANCE_EPS_S = 1e-9
+
+
+class SimClockRelay:
+    """仿真时钟中继状态机（V0.5.0 E-A；纯逻辑，不依赖 rclpy）。
+
+    输入：上行信封的 ``sim_ts``（与 :class:`SessionState` 时钟缓存同源）；
+    输出：应发布到 ``/clock`` 的单调 stamp（秒）；停滞超 ``watchdog_ms``
+    时 :meth:`poll` 返回 None（停发）。
+
+    语义：
+
+    * **相邻 sim_ts 差值驱动**：只有 sim_ts 变大才算推进（不拿墙钟推算
+      仿真时间）；相邻信封的 sim_ts 差就是下游看到的时间增量；
+    * **跨机抖动不倒退**：``stamp = max(上一 stamp, sim_ts)``——乱序/回退
+      的信封不会让 /clock 倒退；
+    * **停滞停发**：sim_ts 超过 ``watchdog_ms`` 墙钟未推进 → 返回 None，
+      下游 ``use_sim_time`` 节点随之超时，不拿旧时钟续命；
+    * ``reset()`` 用于会话切换（新场景 sim_ts 从 0 重新计数，必须解除
+      上一轮的单调钳位）。
+
+    ``watchdog_ms<=0`` 关闭停滞判定（仅联调）。
+    """
+
+    def __init__(self, *, watchdog_ms: int = DEFAULT_WATCHDOG_MS) -> None:
+        self._lock = threading.Lock()
+        self._watchdog_s = max(0.0, float(watchdog_ms) / 1000.0)
+        self._stamp: Optional[float] = None
+        self._last_input: Optional[float] = None
+        self._last_advance_wall: Optional[float] = None
+        self._stalled = False
+
+    def note_sim_ts(self, sim_ts: Optional[float], now: Optional[float] = None) -> bool:
+        """记录一个上行信封的 ``sim_ts``；返回本次是否推进了时钟。"""
+        if sim_ts is None:
+            return False
+        try:
+            ts = float(sim_ts)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(ts):
+            return False
+        now = time.time() if now is None else now
+        with self._lock:
+            advanced = False
+            if self._last_input is None:
+                advanced = True
+                self._last_advance_wall = now
+            elif ts > self._last_input + _CLOCK_ADVANCE_EPS_S:
+                advanced = True
+                self._last_advance_wall = now
+            if advanced:
+                self._stalled = False
+            # 基线只升不降：乱序旧信封不得把「下次推进」的标准拉低
+            if self._last_input is None or ts > self._last_input:
+                self._last_input = ts
+            # 跨机抖动/乱序：单调钳位，不产生时间倒退
+            if self._stamp is None or ts > self._stamp:
+                self._stamp = ts
+            return advanced
+
+    def poll(self, now: Optional[float] = None) -> Optional[float]:
+        """取当前应发布的 stamp（秒）；无时钟或停滞超 watchdog_ms 返回 None。"""
+        now = time.time() if now is None else now
+        with self._lock:
+            if self._stamp is None or self._last_advance_wall is None:
+                return None
+            if (
+                self._watchdog_s > 0.0
+                and (now - self._last_advance_wall) > self._watchdog_s
+            ):
+                self._stalled = True
+                return None
+            return self._stamp
+
+    def reset(self) -> None:
+        """会话切换：清空单调钳位与推进时间戳（新场景 sim_ts 从头计）。"""
+        with self._lock:
+            self._stamp = None
+            self._last_input = None
+            self._last_advance_wall = None
+            self._stalled = False
+
+    @property
+    def stamp(self) -> Optional[float]:
+        """最近一次钳位后的 stamp（未收到 sim_ts 为 None）。"""
+        with self._lock:
+            return self._stamp
+
+    @property
+    def stalled(self) -> bool:
+        """最近一次 :meth:`poll` 是否判为停滞停发。"""
+        with self._lock:
+            return self._stalled
 
 
 class SessionState:
@@ -100,6 +201,14 @@ class SessionState:
         self._last_stale_log_ts = 0.0
         self._boot_ts: Optional[float] = None
         self._stop_ts: Optional[float] = None
+
+        # V0.5.0 E-B：逐流质量统计（recv/drop/seq_gaps）与仿真时钟停滞观测
+        self._stream_recv: Dict[str, int] = {}
+        self._stream_drop: Dict[str, int] = {}
+        self._stream_seq_gaps: Dict[str, int] = {}
+        self._stream_last_seq: Dict[str, int] = {}
+        self._sim_clock_advance_wall: Optional[float] = None
+        self._sim_clock_stall_max_ms = 0.0
 
     # ── 只读视图 ────────────────────────────────────────────────────────────
 
@@ -194,6 +303,7 @@ class SessionState:
                     self._seed = None
                 boot_sim_ts = envelope_sim_ts(meta)
                 if boot_sim_ts is not None:
+                    self._track_sim_clock_locked(boot_sim_ts, now)
                     self._last_sim_ts = boot_sim_ts
                 boot_step_id = envelope_step_id(meta)
                 if boot_step_id is not None:
@@ -235,6 +345,12 @@ class SessionState:
         self._stale = False
         self._boot_ts = None
         self._stop_ts = None
+        self._stream_recv.clear()
+        self._stream_drop.clear()
+        self._stream_seq_gaps.clear()
+        self._stream_last_seq.clear()
+        self._sim_clock_advance_wall = None
+        self._sim_clock_stall_max_ms = 0.0
 
     # ── 帧准入 ──────────────────────────────────────────────────────────────
 
@@ -252,27 +368,106 @@ class SessionState:
         now: Optional[float] = None,
         sim_ts: Optional[float] = None,
         step_id: Optional[int] = None,
+        seq: Optional[int] = None,
     ) -> None:
         """记录一帧已接受的传感器（刷新看门狗时间戳 + 分流计数）。
 
         V0.2.0：``sim_ts``/``step_id`` 非 None 时同步刷新会话时钟缓存
         （控制回传透传与 ROS sim-time stamp 的唯一来源）。
+
+        V0.5.0 E-B：同时维护逐流质量统计——``recv`` 计数、上行信封 ``seq``
+        → ``seq_gaps``（缺口帧数，与仿真端 data_quality 同口径）与仿真时钟
+        停滞观测（相邻推进的最大墙钟间隔 + 当前未推进时长）。
         """
         now = time.time() if now is None else now
         with self._lock:
             self._last_sensor_ts = now
             self._sensor_frames[stream] = self._sensor_frames.get(stream, 0) + 1
+            self._stream_recv[stream] = self._stream_recv.get(stream, 0) + 1
+            if seq is not None:
+                self._track_stream_seq_locked(stream, int(seq))
             if sim_ts is not None:
+                self._track_sim_clock_locked(float(sim_ts), now)
                 self._last_sim_ts = float(sim_ts)
             if step_id is not None:
                 self._last_step_id = int(step_id)
             if self._stale:
                 self._stale = False
 
+    def note_drop(self, stream: str) -> None:
+        """记录一帧在车端被丢弃（限频或解码/装配失败），计入 ``quality.recv.<stream>.drop``。"""
+        with self._lock:
+            self._stream_drop[stream] = self._stream_drop.get(stream, 0) + 1
+
+    def _track_stream_seq_locked(self, stream: str, seq: int) -> None:
+        """累加该流的上行信封 seq 缺口（调用方持锁，V0.5.0 E-B）。
+
+        与仿真端 ``_handle_control`` / 上行缺口口径一致：只计缺口帧数
+        ``seq - last - 1``；重复/乱序（seq <= last）不回写基线，避免误报。
+        """
+        last = self._stream_last_seq.get(stream)
+        if last is not None and seq > last + 1:
+            self._stream_seq_gaps[stream] = (
+                self._stream_seq_gaps.get(stream, 0) + (seq - last - 1)
+            )
+        if last is None or seq > last:
+            self._stream_last_seq[stream] = seq
+
+    def _track_sim_clock_locked(self, sim_ts: float, now: float) -> None:
+        """跟踪仿真时钟推进/停滞（调用方持锁，V0.5.0 E-B）。
+
+        必须在更新 ``_last_sim_ts`` 之前调用：相邻 sim_ts 增大才算推进，
+        推进时把距上次推进的墙钟间隔计入最大停滞；当前未推进时长在
+        :meth:`quality_snapshot` 里按 ``now`` 现算。
+        """
+        if self._sim_clock_advance_wall is None:
+            self._sim_clock_advance_wall = now
+            return
+        prev = self._last_sim_ts
+        if prev is not None and sim_ts > prev + _CLOCK_ADVANCE_EPS_S:
+            stall_ms = max(0.0, (now - self._sim_clock_advance_wall) * 1000.0)
+            if stall_ms > self._sim_clock_stall_max_ms:
+                self._sim_clock_stall_max_ms = stall_ms
+            self._sim_clock_advance_wall = now
+
     def reject(self) -> None:
         """记录一帧被拒（非本会话/未绑定），供诊断定位串实例问题。"""
         with self._lock:
             self._rejected_frames += 1
+
+    def quality_snapshot(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """车端链路质量快照（V0.5.0 E-B，契约 ``carla_edge_control.quality``）。
+
+        结构对齐 HunterCore ``carla_edge_control.schema.json``::
+
+            {recv: {stream: {recv, drop, seq_gaps}},
+             last_sim_ts: float|null, clock_stalled_ms: number}
+
+        ``recv`` 固定覆盖五个上行流（未收到的以 0 计）；``drop`` 由调用方
+        经 :meth:`note_drop` 记入（限频/解码失败）；``clock_stalled_ms`` 取
+        历史最大停滞与当前未推进时长的较大者。
+        """
+        now = time.time() if now is None else now
+        with self._lock:
+            streams: List[str] = list(QUALITY_STREAMS)
+            for name in (*self._stream_recv, *self._stream_drop, *self._stream_seq_gaps):
+                if name not in streams:
+                    streams.append(name)
+            recv: Dict[str, Dict[str, int]] = {}
+            for name in streams:
+                recv[name] = {
+                    "recv": int(self._stream_recv.get(name, 0)),
+                    "drop": int(self._stream_drop.get(name, 0)),
+                    "seq_gaps": int(self._stream_seq_gaps.get(name, 0)),
+                }
+            current_ms = 0.0
+            if self._sim_clock_advance_wall is not None:
+                current_ms = max(0.0, (now - self._sim_clock_advance_wall) * 1000.0)
+            return {
+                "recv": recv,
+                "last_sim_ts": self._last_sim_ts,
+                "clock_stalled_ms": round(max(self._sim_clock_stall_max_ms, current_ms), 1),
+            }
 
     # ── 看门狗 ──────────────────────────────────────────────────────────────
 
@@ -337,6 +532,7 @@ class SessionState:
                 return build_control_frame(
                     0.0, 0.0, self._seq, int(now * 1e9),
                     sim_ts=self._last_sim_ts, step_id=self._last_step_id,
+                    quality=self.quality_snapshot(now),
                 )
             if not self._active or not self._sim_id:
                 return None
@@ -345,6 +541,7 @@ class SessionState:
             return build_control_frame(
                 linear_x, angular_z, self._seq, int(now * 1e9),
                 sim_ts=self._last_sim_ts, step_id=self._last_step_id,
+                quality=self.quality_snapshot(now),
             )
 
     def control_pending(self) -> bool:
@@ -569,5 +766,6 @@ class StreamRateLimiter:
 
 __all__ = [
     "DEFAULT_WATCHDOG_MS", "STALE_LOG_INTERVAL_S", "STREAM_LABELS", "STREAM_LOG_PREFIX",
+    "QUALITY_STREAMS", "SimClockRelay",
     "SessionState", "StreamRateLimiter", "StreamTelemetry",
 ]

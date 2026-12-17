@@ -251,6 +251,13 @@ class FakeTime:
         self.nanosec = nanosec
 
 
+class FakeClockMsg:
+    """rosgraph_msgs/msg/Clock 假类（V0.5.0 E-A /clock 中继）：记录 .clock。"""
+
+    def __init__(self):
+        self.clock = None
+
+
 class FakeClock:
     def now(self):
         return self
@@ -442,6 +449,8 @@ def _install_fakes() -> None:
     mod("std_msgs.msg", Header=_Header)
     pkg("builtin_interfaces")
     mod("builtin_interfaces.msg", Time=FakeTime)
+    pkg("rosgraph_msgs")
+    mod("rosgraph_msgs.msg", Clock=FakeClockMsg)
     mod("tf2_ros", TransformBroadcaster=FakeTF)
     std_srvs_pkg = mod("std_srvs")
     std_srvs_pkg.__path__ = []
@@ -2164,6 +2173,97 @@ def test_standby_heartbeat_and_health_fields(caplog) -> None:
     link = payload["system"]["sil_link"]
     assert link["standby"] is False and link["active"] is True
     assert link["arm_target_sim"] == SIM
+
+
+# ---------------------------------------------------------------------------
+# V0.5.0 E-A：sil_clock_source=sim 中继 /clock
+# ---------------------------------------------------------------------------
+def test_sim_clock_source_publishes_slash_clock_from_envelope() -> None:
+    """sim 档：建 /clock 发布器（best-effort depth1），从信封 sim_ts 中继且停滞停发。"""
+    agent = _agent(sil_clock_source="sim")
+    clock_pubs = [p for p in agent.ros_node.pubs if p.topic == "/clock"]
+    assert len(clock_pubs) == 1
+    assert clock_pubs[0].qos.reliability == "BEST_EFFORT"
+    assert clock_pubs[0].qos.depth == 1
+    pub = clock_pubs[0]
+    # 会话活跃前不发
+    assert agent._publish_sim_clock() is False
+    _boot(agent)                                       # 信封 sim_ts=12.5
+    assert agent._publish_sim_clock() is True
+    assert len(pub.published) == 1
+    stamp = pub.published[-1].clock
+    assert (stamp.sec, stamp.nanosec) == (12, 500000000)
+    # 新信封推进 sim_ts → /clock 前进
+    agent.on_message(_env("ego_state", _ego_payload(), sim_ts=12.6), TOPIC)
+    assert agent._publish_sim_clock() is True
+    stamp = pub.published[-1].clock
+    assert (stamp.sec, stamp.nanosec) == (12, 600000000)
+    # 跨机抖动（更小 sim_ts）不得让 /clock 倒退
+    agent.on_message(_env("ego_state", _ego_payload(), sim_ts=12.2), TOPIC)
+    assert agent._publish_sim_clock() is True
+    stamp = pub.published[-1].clock
+    assert (stamp.sec, stamp.nanosec) == (12, 600000000)
+    # 信封停滞超 watchdog_ms（默认 500ms）→ 停发
+    assert agent._publish_sim_clock(now=time.time() + 5.0) is False
+    assert len(pub.published) == 3
+
+
+def test_wall_clock_source_creates_no_slash_clock_publisher() -> None:
+    """默认 wall 档不得发布 /clock（避免与仿真端/多车双发布者）。"""
+    agent = _agent()
+    assert agent.clock_source == "wall"
+    assert [p for p in agent.ros_node.pubs if p.topic == "/clock"] == []
+    assert mod.DEFAULT_CONFIG["sil_clock_source"] == "wall"
+    assert mod.DEFAULT_CONFIG["clock_topic"] == "/clock"
+
+
+def test_sim_clock_source_uses_sim_ts_for_ros_stamp() -> None:
+    """sim 档：即使 use_sim_time=False，ROS stamp 也走信封 sim_ts（与 /clock 同源）。"""
+    agent = _agent(sil_clock_source="sim")
+    _boot(agent)
+    _feed(agent, "ego_state", _ego_payload())
+    stamp = agent.publishers["odom"].published[0].header.stamp
+    assert (stamp.sec, stamp.nanosec) == (12, 500000000)
+
+
+# ---------------------------------------------------------------------------
+# V0.5.0 E-B：control 帧 quality + meta.step_id 回退
+# ---------------------------------------------------------------------------
+def test_sensor_step_id_falls_back_to_meta_and_control_carries_quality() -> None:
+    """HunterSim 把 step_id 打在 meta.step_id；控制回传须带该 step_id 与 quality 快照。"""
+    agent = _agent()
+    _boot(agent)
+    _feed(agent, "ego_state", _ego_payload(), meta={"step_id": 77})
+    agent.on_cmd_vel(_twist(1.2, 0.3))
+    frame = _frames(agent.control_producer)[0]
+    assert frame["step_id"] == 77
+    q = frame["quality"]
+    assert set(q) == {"recv", "last_sim_ts", "clock_stalled_ms"}
+    assert set(q["recv"]["ego_state"]) == {"recv", "drop", "seq_gaps"}
+    assert q["recv"]["ego_state"]["recv"] == 1
+    assert q["last_sim_ts"] == 12.5
+
+
+def test_rate_limited_frame_counted_in_quality_drop() -> None:
+    """限频丢弃计入 quality.recv.<stream>.drop，但 recv 仍计准入帧数。"""
+    agent = _agent(lidar_fps=1.0)
+    _boot(agent)
+    payload = _lidar_payload([(1.0, 2.0, 3.0, 4.0)])
+    _feed(agent, "lidar", payload, {"point_bytes": 16})
+    _feed(agent, "lidar", payload, {"point_bytes": 16})
+    snap = agent.session.quality_snapshot()
+    assert snap["recv"]["lidar"]["recv"] == 2
+    assert snap["recv"]["lidar"]["drop"] == 1
+
+
+def test_decode_failure_counted_in_quality_drop() -> None:
+    """解码失败（非 xyzI 整数倍点云）计入 quality.recv.lidar.drop。"""
+    agent = _agent()
+    _boot(agent)
+    _feed(agent, "lidar", b"\x00\x00\x00", {"point_bytes": 16})
+    snap = agent.session.quality_snapshot()
+    assert snap["recv"]["lidar"]["recv"] == 1
+    assert snap["recv"]["lidar"]["drop"] == 1
 
 
 def main() -> int:

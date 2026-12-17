@@ -6,8 +6,10 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.substitutions import Command
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -15,6 +17,7 @@ def generate_launch_description():
     xacro_file = os.path.join(pkg_share, 'urdf', 'hunter_se.urdf.xacro')
 
     # robot_state_publisher：解析 xacro → robot_description，发布静态 TF
+    # V0.5.0 E-A：use_sim_time 由 launch 参数注入（默认 false；SIL sim 档为 true）
     robot_state_publisher = Node(
         package='robot_state_publisher',
         executable='robot_state_publisher',
@@ -22,10 +25,14 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'robot_description': Command(['xacro', ' ', xacro_file]),
-            'use_sim_time': False,
+            'use_sim_time': ParameterValue(
+                LaunchConfiguration('use_sim_time'), value_type=bool),
         }],
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'use_sim_time', default_value='false',
+            description='使用 /clock 仿真时钟'),
         robot_state_publisher,
     ])

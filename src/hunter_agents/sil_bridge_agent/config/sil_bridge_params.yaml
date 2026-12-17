@@ -1,4 +1,4 @@
-# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.4.0 / HunterSim V3.11.0）
+# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.5.0 / HunterSim V3.12.0）
 #
 # ⚠ 安全约定：本文件**不写任何凭据**。Broker / SCRAM 口令 / mTLS 证书路径统一来自
 #   /etc/hunter/kafka/kafka.properties（目录 0750 / properties 0640 / 私钥 0600，不入版本库）。
@@ -34,7 +34,18 @@ sil_bridge_agent:
     # 传感器断流阈值：与仿真端 EdgeLinkSettings.watchdog_ms 和车端 safety_guard
     # scan_timeout/cmd_timeout(0.5s) 同口径。断流即停发 ROS 帧，让车端超时停车语义生效。
     watchdog_ms: 500
-    # ── 统一时钟契约（V0.2.0；V0.4.1 起默认墙钟）──
+    # ── 统一时钟契约（V0.2.0；V0.4.1 起默认墙钟；V0.5.0 新增 sil_clock_source）──
+    # sil_clock_source 时钟源档位（V0.5.0 E-A）：
+    #   "wall"（默认）：墙钟 stamp —— 与 hunter_sil.launch.py「时钟纪律」一致，
+    #     链路不发布 /clock，下游各节点 use_sim_time=false。
+    #   "sim"：本 Agent 从上行信封 sim_ts 中继发布 /clock（rosgraph_msgs/Clock，
+    #     best-effort 20Hz；信封停滞超 watchdog_ms 停发、单调不倒退），
+    #     由 hunter_sil.launch.py sil_clock_source:=sim 统一注入 use_sim_time:=true。
+    #     launch 经环境变量 HUNTER_SIL_CLOCK_SOURCE 覆盖本项（优先于本 YAML）；
+    #     ⚠ 手工改本项不会自动改下游 use_sim_time，须整条联调链路一起切。
+    sil_clock_source: "wall"
+    # /clock 发布话题（仅 sil_clock_source=sim 时生效）。
+    clock_topic: "/clock"
     # true：ROS 消息 stamp 用上行信封 sim_ts（仿真时钟），控制回传透传
     #   sim_ts/step_id；前置条件：**整条联调链路同按仿真时间轴**（仿真端发布
     #   /clock 且下游各节点 use_sim_time=true）。只开本端会让墙钟下游的全丢：
@@ -43,6 +54,7 @@ sil_bridge_agent:
     # false（默认，V0.4.1 起）：墙钟 stamp —— 与 hunter_sil.launch.py「时钟纪律」
     #   一致（SIL 固定墙钟，链路无 /clock 发布者）。控制回传帧仍透传
     #   sim_ts/step_id（由会话缓存驱动，与 stamp 时钟无关）。
+    # 注：V0.5.0 起 sil_clock_source=sim 时 _stamp 同样走仿真时钟（等价 use_sim_time=true）。
     use_sim_time: false
     sensor_topic_regex: "^carla\\..+\\.edge_sensor$"   # librdkafka：以 ^ 开头即正则订阅
     consumer_group: "hunter-sil-bridge"

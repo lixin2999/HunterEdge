@@ -13,6 +13,10 @@ r"""sil_bridge.launch.py — 真 SIL 桥接 Agent 启动入口（HunterEdge V0.2
     # 整栈 SIL 模式（推荐：不启动真实传感器驱动/CAN/LIO）
     ros2 launch hunter_bringup hunter_sil.launch.py
 
+    # V0.5.0 时钟源档位覆盖（wall 默认 | sim 中继 /clock，等价环境变量
+    # HUNTER_SIL_CLOCK_SOURCE，优先于 YAML）：
+    ros2 launch sil_bridge_agent sil_bridge.launch.py clock_source:=sim
+
 ⚠ 本 launch **只启动桥接**，不启动感知/决策/auto_mission；被测全栈由
 hunter_sil.launch.py 统一编排（避免这里重复启动造成双发布者）。
 """
@@ -30,10 +34,17 @@ def generate_launch_description():
     default_params = os.path.join(pkg_share, 'config', 'sil_bridge_params.yaml')
 
     params_file = LaunchConfiguration('params_file')
+    clock_source = LaunchConfiguration('clock_source')
     declare_params = DeclareLaunchArgument(
         'params_file',
         default_value=os.environ.get('HUNTER_SIL_CONFIG', default_params),
         description='SIL 桥接参数 YAML（不含任何 Kafka 凭据；凭据取 /etc/hunter/kafka）',
+    )
+    # V0.5.0 E-A：空串 = 沿用 YAML 的 sil_clock_source；wall|sim 覆盖之。
+    declare_clock_source = DeclareLaunchArgument(
+        'clock_source',
+        default_value='',
+        description='sil_clock_source 覆盖（wall|sim）；空=沿用 YAML 配置',
     )
 
     # executable 用 scripts/sil_bridge_node（装到 lib/<pkg>/），**不用 console_scripts**：
@@ -49,10 +60,12 @@ def generate_launch_description():
         additional_env={
             'RMW_IMPLEMENTATION': os.environ.get('HUNTER_RMW_IMPLEMENTATION', ''),
             'PYTHONUNBUFFERED': '1',
+            # V0.5.0 E-A：sil_clock_source 经环境变量注入（load_config 优先于 YAML）
+            'HUNTER_SIL_CLOCK_SOURCE': clock_source,
         },
         # SIGINT 让 Python 抛 KeyboardInterrupt → run() 的 finally 补零速 + flush + 关节点
         sigterm_timeout='20',
         sigkill_timeout='10',
     )
 
-    return LaunchDescription([declare_params, bridge])
+    return LaunchDescription([declare_params, declare_clock_source, bridge])

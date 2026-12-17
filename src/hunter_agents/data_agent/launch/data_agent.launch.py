@@ -10,6 +10,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -22,12 +23,19 @@ def generate_launch_description():
             default_value=os.path.join(pkg_share, 'config', 'data_agent_params.yaml'),
             description='data_agent 参数文件路径',
         ),
+        # V0.5.0 E-A：默认墙钟；SIL sil_clock_source:=sim 时注入 true
+        DeclareLaunchArgument(
+            'use_sim_time', default_value='false',
+            description='使用 /clock 仿真时钟'),
         Node(
             package='data_agent',
             executable='data_agent_node',
             name='data_agent',
             output='screen',
-            parameters=[params_file],
+            parameters=[params_file, {
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool),
+            }],
             # 崩溃自愈：ros2 launch 不会因子节点退出而退出，而 hunter-edge.service 的
             # Restart=on-failure 只覆盖 launch 父进程 → 旧配置下 data_agent 崩了以后
             # 服务仍是 active (running)，平台却永久 `offline`（2026-10-22 事故的另一半风险）。

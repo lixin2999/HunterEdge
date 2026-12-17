@@ -10,6 +10,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -23,6 +24,10 @@ def generate_launch_description():
             default_value=default_params,
             description='command_agent 参数文件路径（凭据不在此文件，见 /etc/hunter/kafka/kafka.properties）',
         ),
+        # V0.5.0 E-A：默认墙钟；SIL sil_clock_source:=sim 时注入 true
+        DeclareLaunchArgument(
+            'use_sim_time', default_value='false',
+            description='使用 /clock 仿真时钟'),
         Node(
             package='command_agent',
             # 用 lib/command_agent/command_agent_node（普通脚本，不依赖 setuptools 元数据）；
@@ -30,6 +35,9 @@ def generate_launch_description():
             executable='command_agent_node',
             name='command_agent',
             output='screen',
-            parameters=[params_file],
+            parameters=[params_file, {
+                'use_sim_time': ParameterValue(
+                    LaunchConfiguration('use_sim_time'), value_type=bool),
+            }],
         ),
     ])

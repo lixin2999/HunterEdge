@@ -45,7 +45,8 @@ Topic ``carla.{sim_id}.edge_sensor``，JSON 信封::
 
 下行 Topic ``carla.{sim_id}.edge_control``：``{linear_x, angular_z, wall_ts_ns, seq}``，
 V0.2.0 可选携带 ``sim_ts``/``step_id``（统一时钟契约，仿真端看门狗叠加
-sim-time 滞后判据；旧版仿真端无字段时忽略）。
+sim-time 滞后判据；旧版仿真端无字段时忽略）；V0.5.0 可选携带 ``quality``
+（E-B 车端链路质量快照，结构见 HunterCore ``carla_edge_control.schema.json``）。
 """
 from __future__ import annotations
 
@@ -199,6 +200,17 @@ def envelope_sim_ts(source: Dict[str, Any]) -> Optional[float]:
 def envelope_step_id(source: Dict[str, Any]) -> Optional[int]:
     """安全取同步步进序号 ``step_id``（缺失/非法返回 None）。"""
     value = source.get("step_id")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def envelope_seq(source: Dict[str, Any]) -> Optional[int]:
+    """安全取上行信封序号 ``seq``（V0.5.0，车端质量统计跳号用；缺失/非法返回 None）。"""
+    value = source.get("seq")
     if value is None:
         return None
     try:
@@ -449,6 +461,7 @@ def build_control_frame(
     wall_ts_ns: Optional[int] = None,
     sim_ts: Optional[float] = None,
     step_id: Optional[int] = None,
+    quality: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """构造下行控制帧（Twist 语义，与仿真端 ``_handle_control`` 对齐）。
 
@@ -458,6 +471,10 @@ def build_control_frame(
     V0.2.0：``sim_ts``/``step_id`` 可选透传（统一时钟契约）：仅在非 None 时
     写入，旧版调用产出的帧与 V0.1.x 逐字节一致；仿真端据此叠加 sim-time
     滞后判据（控制帧绑定的仿真时刻落后当前 sim_time 超阈 → stale）。
+
+    V0.5.0：``quality`` 可选车端链路质量快照（``{recv:{stream:{recv,drop,
+    seq_gaps}}, last_sim_ts, clock_stalled_ms}``，E-B）；仅在非 None 时写入，
+    旧调用键集 ``{linear_x, angular_z, wall_ts_ns, seq}`` 保持不变。
     """
     frame: Dict[str, Any] = {
         "linear_x": _f(linear_x),
@@ -469,6 +486,8 @@ def build_control_frame(
         frame["sim_ts"] = float(sim_ts)
     if step_id is not None:
         frame["step_id"] = int(step_id)
+    if quality is not None:
+        frame["quality"] = quality
     return frame
 
 
@@ -489,7 +508,7 @@ __all__ = [
     "carla_position_to_ros", "carla_angular_to_ros", "carla_euler_to_ros",
     "euler_to_quaternion", "carla_pose_to_ros_quaternion",
     "decode_envelope", "envelope_payload", "envelope_meta",
-    "envelope_sim_ts", "envelope_step_id",
+    "envelope_sim_ts", "envelope_step_id", "envelope_seq",
     "session_phase", "session_sim_id", "sim_id_from_topic",
     "sim_id_stamp", "sensor_topic_candidates", "latest_sensor_topic", "topic_age_s",
     "decode_imu", "decode_ego_state", "decode_depth",

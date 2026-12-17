@@ -54,12 +54,19 @@ sil_bridge 用 round_max_age_s 跳过超龄旧轮、新场景出现后自动实�
    **SIL 航点必须是 CARLA 场景坐标**（Town 地图与实车地图不匹配，这正是选
    mapping cruise 而非 nav 的原因）；用 auto_params_file 指向 SIL 专用 YAML。
 
-时钟纪律
---------
-SIL **固定墙钟**，故意不提供 `use_sim_time` 旋钮：链路里没有 /clock 发布者，置 true
-会让所有节点定时器停摆（表现为整栈静默不动且无报错），故各节点一律定 False。
-sil_bridge 也一律用**墙钟**打 stamp（CARLA 仿真经过秒不是 Unix epoch，当 stamp 会被
-TF/消息滤波器判为远古消息全量丢弃）。
+时钟纪律（V0.5.0 起双档）
+------------------------
+`sil_clock_source`（默认 `wall`，可选 `sim`）统一控制整栈时钟轴：
+
+* `wall`（默认）：**固定墙钟** —— 链路无 /clock 发布者，本文件给全部节点（含
+  cloud_to_scan / auto_mission 与各子 launch）注入 `use_sim_time:=false`；
+  sil_bridge 用**墙钟**打 stamp（CARLA 仿真经过秒不是 Unix epoch，当 stamp 会被
+  TF/消息滤波器判为远古消息全量丢弃）。
+* `sim`（V0.5.0 E-A）：sil_bridge 从上行信封 sim_ts 中继发布 `/clock`
+  （rosgraph_msgs/Clock，best-effort 20Hz，信封停滞超 watchdog_ms 停发、单调不
+  倒退），本文件统一给全部节点注入 `use_sim_time:=true`。⚠ 选了 `sim` 但 /clock
+  未起（仿真端未上行）时，所有节点定时器会停摆（整栈静默不动且无报错），
+  排查先 `ros2 topic hz /clock`。
 
 用法
 ----
@@ -68,6 +75,9 @@ TF/消息滤波器判为远古消息全量丢弃）。
     # auto_params_file 默认即 /etc/hunter/sil_waypoints.yaml（与 sil_bridge 的
     # waypoints_active_file 默认一致：部署 /etc/hunter/sil_waypoints.d/ 后，
     # boot 时按仿真地图自动装载，无需手工指定）
+
+    # 仿真时钟档（V0.5.0 E-A）：整栈 use_sim_time:=true 且 sil_bridge 中继 /clock
+    ros2 launch hunter_bringup hunter_sil.launch.py sil_clock_source:=sim
 
     # 仿真侧会话 boot 后，启动巡航（无需先验地图）
     ros2 service call /auto_mission/start_mapping_cruise std_srvs/srv/Trigger
@@ -148,6 +158,11 @@ def generate_launch_description():
             'record_bag', default_value='false',
             description='可选：rosbag2 录制关键话题（/cmd_vel /chassis/state /Odometry 等），'
                         '输出目录 HUNTER_SIL_BAG_DIR（默认 /tmp/hunter_sil_bags）'),
+        # V0.5.0 E-A：整栈时钟轴唯一旋钮（开启时本文件统一注入 use_sim_time:=true）
+        DeclareLaunchArgument(
+            'sil_clock_source', default_value='wall', choices=['wall', 'sim'],
+            description='时钟源档位：wall=固定墙钟（默认，无 /clock）；'
+                        'sim=sil_bridge 从信封 sim_ts 中继 /clock 且整栈 use_sim_time:=true'),
     ]
 
     def local_src(*parts):
@@ -157,121 +172,158 @@ def generate_launch_description():
         return PythonLaunchDescriptionSource(
             os.path.join(get_package_share_directory(pkg), *parts))
 
-    # ---- 1. URDF 静态 TF（base_link → rslidar/camera_color_optical_frame/imu）----
-    # 必须保留：pointcloud_to_laserscan 的 target_frame=base_link 与感知的外参换算
-    # 全靠它；缺它则 /scan 全丢帧。动态 TF（odom→base_link、map→odom）由 sil_bridge 发。
-    description = _isolated(local_src('description.launch.py'))
+    def _launch_stack(context, *args, **kwargs):
+        """按 sil_clock_source 构建并返回整栈节点（V0.5.0 E-A）。
 
-    # ---- 2. SIL 桥接（替代传感器驱动 + CAN + LIO/EKF + 全局定位）----
-    # 与 hunter_full.launch.py §6b 同一坑：GroupAction(scoped=True, forwarding=False)
-    # 建立空作用域后才对 launch_arguments 里的 LaunchConfiguration 求值，父作用域
-    # 的 sil_params_file 已被清空 → "launch configuration does not exist"。
-    # 故用 OpaqueFunction 在 execute 阶段（Declare 已完成）读父作用域的值，
-    # 再以字面量传入 _isolated，保留作用域隔离语义。
-    def _launch_sil_bridge(context, *args, **kwargs):
+        与 sil_bridge 同一理由：GroupAction(scoped=True, forwarding=False) 建立空
+        作用域后才对 launch_arguments 里的 LaunchConfiguration 求值，父作用域不可读
+        → 故在 execute 阶段读声明值，再以**字面量**（布尔 / 'true'|'false' 串）传给
+        各节点与子 launch。
+        """
+        raw = str(context.launch_configurations.get('sil_clock_source', 'wall'))
+        source = raw.strip().lower()
+        if source not in ('wall', 'sim'):
+            source = 'wall'
+        sim_time = source == 'sim'
+        sim_time_str = 'true' if sim_time else 'false'
+        sim_time_args = {'use_sim_time': sim_time_str}
+
+        # ---- 1. URDF 静态 TF（base_link → rslidar/camera_color_optical_frame/imu）----
+        # 必须保留：pointcloud_to_laserscan 的 target_frame=base_link 与感知的外参换算
+        # 全靠它；缺它则 /scan 全丢帧。动态 TF（odom→base_link、map→odom）由 sil_bridge 发。
+        description = _isolated(local_src('description.launch.py'),
+                                launch_arguments=sim_time_args)
+
+        # ---- 2. SIL 桥接（替代传感器驱动 + CAN + LIO/EKF + 全局定位）----
+        # 与 hunter_full.launch.py §6b 同一坑：GroupAction(scoped=True, forwarding=False)
+        # 建立空作用域后才对 launch_arguments 里的 LaunchConfiguration 求值，父作用域
+        # 的 sil_params_file 已被清空 → "launch configuration does not exist"。
+        # 故用 OpaqueFunction 在 execute 阶段（Declare 已完成）读父作用域的值，
+        # 再以字面量传入 _isolated，保留作用域隔离语义。
         params_file = context.launch_configurations.get(
             'sil_params_file',
             os.path.join(sil_share, 'config', 'sil_bridge_params.yaml'))
-        return [_isolated(
+        sil_bridge = _isolated(
             pkg_src('sil_bridge_agent', 'launch', 'sil_bridge.launch.py'),
-            launch_arguments={'params_file': params_file})]
+            launch_arguments={
+                'params_file': params_file,
+                # V0.5.0 E-A：经 HUNTER_SIL_CLOCK_SOURCE 覆盖 sil_clock_source
+                'clock_source': source,
+            })
 
-    sil_bridge = OpaqueFunction(function=_launch_sil_bridge)
+        # ---- 3. 点云 → 激光扫描（原只在 hunter_autonomous_nav 的 nav 分支）----
+        # 参数与 nav 分支同源（range_min 0.70 / 1° 束 / transform_tolerance 0.3），
+        # 保证 SIL 与实车的 /scan 几何一致，评估结论才可迁移。
+        cloud_to_scan = Node(
+            package='pointcloud_to_laserscan',
+            executable='pointcloud_to_laserscan_node',
+            name='pointcloud_to_laserscan',
+            output='screen',
+            remappings=[('cloud_in', '/lidar_points'), ('scan', '/scan')],
+            parameters=[{
+                'target_frame': 'base_link',
+                'transform_tolerance': 0.3,
+                'min_height': -0.2,
+                'max_height': 0.8,
+                'angle_min': -3.14159,
+                'angle_max': 3.14159,
+                'angle_increment': 0.017453293,
+                'scan_time': 0.1,
+                'range_min': 0.70,
+                'range_max': 50.0,
+                'use_inf': True,
+                # V0.5.0 E-A：跟随 sil_clock_source（见模块 docstring「时钟纪律」）
+                'use_sim_time': sim_time,
+            }],
+        )
 
-    # ---- 3. 点云 → 激光扫描（原只在 hunter_autonomous_nav 的 nav 分支）----
-    # 参数与 nav 分支同源（range_min 0.70 / 1° 束 / transform_tolerance 0.3），
-    # 保证 SIL 与实车的 /scan 几何一致，评估结论才可迁移。
-    cloud_to_scan = Node(
-        package='pointcloud_to_laserscan',
-        executable='pointcloud_to_laserscan_node',
-        name='pointcloud_to_laserscan',
-        output='screen',
-        remappings=[('cloud_in', '/lidar_points'), ('scan', '/scan')],
-        parameters=[{
-            'target_frame': 'base_link',
-            'transform_tolerance': 0.3,
-            'min_height': -0.2,
-            'max_height': 0.8,
-            'angle_min': -3.14159,
-            'angle_max': 3.14159,
-            'angle_increment': 0.017453293,
-            'scan_time': 0.1,
-            'range_min': 0.70,
-            'range_max': 50.0,
-            'use_inf': True,
-            # SIL 不变量：无 /clock 发布者，固定墙钟（见模块 docstring「时钟纪律」）
-            'use_sim_time': False,
-        }],
-    )
+        # ---- 4. 感知 + 融合（被测对象，与实车完全同一套参数）----
+        perception = _isolated(local_src('perception.launch.py'),
+                               condition=IfCondition(use_perception),
+                               launch_arguments=sim_time_args)
 
-    # ---- 4. 感知 + 融合（被测对象，与实车完全同一套参数）----
-    perception = _isolated(local_src('perception.launch.py'),
-                           condition=IfCondition(use_perception))
+        # ---- 5. 决策仲裁（输出 AUTO 是 cruise 的前置门控）----
+        # V0.2.13：SIL 专用口径。实车 /chassis/state 是 100Hz CAN 反馈，100ms 断流制动语义
+        #   成立；但 SIL 下它由 sil_bridge 从 Kafka ego_state 流发布（限频 20Hz，实测到车
+        #   周期 135ms 级，叠加消费停顿可达 500ms+），沿用 0.1s 会让仲裁在 ESTOP↔AUTO 间
+        #   每秒横跳 7~10 次（2026-12-07 现场 28s 内约 200 次）。
+        # V0.2.18：0.5s 仍然不够。2026-12-08 实测 `ros2 topic hz /chassis/state`：
+        #   average 5.4~8.4Hz、min 51ms、**max 2.371s**；decision_making 日志是严格 10s 周期
+        #   （AUTO 保持 7.8s → ESTOP 2.3s → AUTO…），ESTOP 段宽度与 hz 的 max 完全一致。
+        #   0.5s < 2.371s ⇒ 每轮必进 ESTOP，auto_mission 的 mapping_paused_ 被打成 132 次，
+        #   表现就是「/cmd_vel 20Hz 但全零、位移 0.03m、评估零速」。故放宽到 4.0s（≈1.7×
+        #   实测 max）；进 ESTOP 仍是当拍生效，只放宽「底盘多久没反馈才算断」这一条线。
+        #   实车路径不经本文件，100ms CAN 制动语义不受影响。
+        #   mode_confirm_ticks 保持 5 拍（500ms）——离开 ESTOP 需连续一致。
+        #   两个值都以字面量传入（经 _isolated 传 LaunchConfiguration 会在空作用域报错）。
+        decision_making = _isolated(
+            pkg_src('decision_making', 'launch', 'decision_making.launch.py'),
+            launch_arguments={
+                'chassis_timeout': '4.0',
+                'mode_confirm_ticks': '5',
+                'use_sim_time': sim_time_str,
+            })
 
-    # ---- 5. 决策仲裁（输出 AUTO 是 cruise 的前置门控）----
-    # V0.2.13：SIL 专用口径。实车 /chassis/state 是 100Hz CAN 反馈，100ms 断流制动语义
-    #   成立；但 SIL 下它由 sil_bridge 从 Kafka ego_state 流发布（限频 20Hz，实测到车
-    #   周期 135ms 级，叠加消费停顿可达 500ms+），沿用 0.1s 会让仲裁在 ESTOP↔AUTO 间
-    #   每秒横跳 7~10 次（2026-12-07 现场 28s 内约 200 次）。
-    # V0.2.18：0.5s 仍然不够。2026-12-08 实测 `ros2 topic hz /chassis/state`：
-    #   average 5.4~8.4Hz、min 51ms、**max 2.371s**；decision_making 日志是严格 10s 周期
-    #   （AUTO 保持 7.8s → ESTOP 2.3s → AUTO…），ESTOP 段宽度与 hz 的 max 完全一致。
-    #   0.5s < 2.371s ⇒ 每轮必进 ESTOP，auto_mission 的 mapping_paused_ 被打成 132 次，
-    #   表现就是「/cmd_vel 20Hz 但全零、位移 0.03m、评估零速」。故放宽到 4.0s（≈1.7×
-    #   实测 max）；进 ESTOP 仍是当拍生效，只放宽「底盘多久没反馈才算断」这一条线。
-    #   实车路径不经本文件，100ms CAN 制动语义不受影响。
-    #   mode_confirm_ticks 保持 5 拍（500ms）——离开 ESTOP 需连续一致。
-    #   两个值都以字面量传入（经 _isolated 传 LaunchConfiguration 会在空作用域报错）。
-    decision_making = _isolated(
-        pkg_src('decision_making', 'launch', 'decision_making.launch.py'),
-        launch_arguments={
-            'chassis_timeout': '4.0',
-            'mode_confirm_ticks': '5',
-        })
+        # ---- 6. auto_mission（mapping cruise，/cmd_vel 唯一所有者）----
+        # 参数与 hunter_autonomous_nav.launch.py 的 _mapping_nodes 逐项对齐，
+        # 只去掉 fast_lio2_param_injector / pcd_to_map / waypoint_recorder（依赖 LIO 写盘）。
+        auto_mission = Node(
+            package='auto_mission',
+            executable='auto_mission_node',
+            name='auto_mission_node',
+            output='screen',
+            parameters=[
+                LaunchConfiguration('auto_params_file'),
+                {'mission_mode': 'mapping'},
+                # start_mapping_cruise 服务触发时从此文件热重载航点
+                {'params_file': LaunchConfiguration('auto_params_file')},
+                {'enable_mapping_remote_bridge': True},
+                {'remote_cmd_topic': '/remote/command'},
+                {'mapping_remote_timeout': 2.0},
+                {'mapping_wheelbase': 0.46},
+                {'mapping_remote_max_vel': 2.0},
+                # V0.2.13：未启动巡航时也按 5Hz 发零速 /cmd_vel，让仿真端
+                #   EDGE_LINK_FIRST_CONTROL_TIMEOUT_S（默认 30s）不再依赖「人工及时调服务」；
+                #   实车该参数默认 0.0（不发），本行仅 SIL 生效。
+                {'mapping_idle_cmd_hz': 5.0},
+                # V0.2.18：/Odometry 与 /chassis/state 同源（sil_bridge 同一回调里一起发布），
+                #   同样会撞上那 2.3s 空洞（实测 max 2.371s）。实车默认 1.0s 会让巡航每轮都判
+                #   「FAST-LIO2 /Odometry 超时」停车，故与 chassis_timeout 同口径放宽。
+                {'cruise_odom_timeout': 4.0},
+                # 同理：/perception/fused_objects 走同一条 Kafka 链路，默认 2.0s 也偏紧。
+                {'perception_timeout': 4.0},
+                # V0.5.0 E-A：跟随 sil_clock_source（见模块 docstring「时钟纪律」）
+                {'use_sim_time': sim_time},
+            ],
+        )
 
-    # ---- 6. auto_mission（mapping cruise，/cmd_vel 唯一所有者）----
-    # 参数与 hunter_autonomous_nav.launch.py 的 _mapping_nodes 逐项对齐，
-    # 只去掉 fast_lio2_param_injector / pcd_to_map / waypoint_recorder（依赖 LIO 写盘）。
-    auto_mission = Node(
-        package='auto_mission',
-        executable='auto_mission_node',
-        name='auto_mission_node',
-        output='screen',
-        parameters=[
-            LaunchConfiguration('auto_params_file'),
-            {'mission_mode': 'mapping'},
-            # start_mapping_cruise 服务触发时从此文件热重载航点
-            {'params_file': LaunchConfiguration('auto_params_file')},
-            {'enable_mapping_remote_bridge': True},
-            {'remote_cmd_topic': '/remote/command'},
-            {'mapping_remote_timeout': 2.0},
-            {'mapping_wheelbase': 0.46},
-            {'mapping_remote_max_vel': 2.0},
-            # V0.2.13：未启动巡航时也按 5Hz 发零速 /cmd_vel，让仿真端
-            #   EDGE_LINK_FIRST_CONTROL_TIMEOUT_S（默认 30s）不再依赖「人工及时调服务」；
-            #   实车该参数默认 0.0（不发），本行仅 SIL 生效。
-            {'mapping_idle_cmd_hz': 5.0},
-            # V0.2.18：/Odometry 与 /chassis/state 同源（sil_bridge 同一回调里一起发布），
-            #   同样会撞上那 2.3s 空洞（实测 max 2.371s）。实车默认 1.0s 会让巡航每轮都判
-            #   「FAST-LIO2 /Odometry 超时」停车，故与 chassis_timeout 同口径放宽。
-            {'cruise_odom_timeout': 4.0},
-            # 同理：/perception/fused_objects 走同一条 Kafka 链路，默认 2.0s 也偏紧。
-            {'perception_timeout': 4.0},
-            {'use_sim_time': False},   # SIL 不变量：固定墙钟，无 /clock 发布者
-        ],
-    )
+        # ---- 7. 平台互联 Agent（车端→平台契约不变）----
+        data_agent = _isolated(pkg_src('data_agent', 'launch', 'data_agent.launch.py'),
+                               condition=IfCondition(use_data_agent),
+                               launch_arguments=sim_time_args)
+        command_agent = _isolated(
+            pkg_src('command_agent', 'launch', 'command_agent.launch.py'),
+            condition=IfCondition(use_command_agent),
+            launch_arguments=sim_time_args)
 
-    # ---- 7. 平台互联 Agent（车端→平台契约不变）----
-    data_agent = _isolated(pkg_src('data_agent', 'launch', 'data_agent.launch.py'),
-                           condition=IfCondition(use_data_agent))
-    command_agent = _isolated(
-        pkg_src('command_agent', 'launch', 'command_agent.launch.py'),
-        condition=IfCondition(use_command_agent))
+        # ---- 8. health_monitor（默认关闭，见 use_health_monitor 说明）----
+        health_monitor = _isolated(
+            pkg_src('health_monitor', 'launch', 'health_monitor.launch.py'),
+            condition=IfCondition(use_health_monitor),
+            launch_arguments=sim_time_args)
 
-    # ---- 8. health_monitor（默认关闭，见 use_health_monitor 说明）----
-    health_monitor = _isolated(
-        pkg_src('health_monitor', 'launch', 'health_monitor.launch.py'),
-        condition=IfCondition(use_health_monitor))
+        stack = [description, sil_bridge, cloud_to_scan, perception,
+                 decision_making, auto_mission, data_agent,
+                 command_agent, health_monitor]
+        if sim_time:
+            stack.append(LogInfo(msg=(
+                '[时钟纪律] sil_clock_source=sim：/clock 由 sil_bridge_agent 从上行信封 '
+                'sim_ts 中继（best-effort 20Hz，信封停滞超 watchdog_ms 停发、单调不倒退）；'
+                '整栈节点已注入 use_sim_time:=true。若 /clock 未起整栈定时器会静默停摆，'
+                '排查先 ros2 topic hz /clock。')))
+        return stack
+
+    stack = OpaqueFunction(function=_launch_stack)
 
     def _optional_rosbag(context, *args, **kwargs):
         enabled = str(context.launch_configurations.get('record_bag', 'false')).strip().lower()
@@ -304,14 +356,6 @@ def generate_launch_description():
 
     return LaunchDescription(declares + [
         banner,
-        description,
-        sil_bridge,
-        cloud_to_scan,
-        perception,
-        decision_making,
-        auto_mission,
-        data_agent,
-        command_agent,
-        health_monitor,
+        stack,
         rosbag_record,
     ])
