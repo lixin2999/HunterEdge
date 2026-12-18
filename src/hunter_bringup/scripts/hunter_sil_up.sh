@@ -70,6 +70,15 @@
 #   bridge_armed=1，兜底 `ros2 service call` 从未执行；`grep -m1`（全日志）让 ③a
 #   永远回显首轮旧行。本版把 ③/③a/⑤b 的判据限定在**当轮日志切片**（自最后一个
 #   `SIL 会话开始：sim_id=<当轮>` 锚点起）；bridge_armed 只认当轮 `sim_id=` 成功行。
+#   V0.5.0 修 V0.4.1 切片**只快照一次**的缺陷（2026-12-17 sim 档首轮实测）：`round_log`
+#   在 arm_and_verify 开头 tail 一次后不再刷新，此后桥接/节点写进日志的「SIL 自动巡航：调用
+#   … 成功」「[巡航] 自动巡航已启动」永远进不了切片 ⇒ bridge_armed 恒 0（总走脚本兜底）、
+#   ③a 恒假阴性「日志里没有『自动巡航已启动』」、⑤b 因 node_speed 空而跳过。本版抽出
+#   round_slice()，每次判据前按同一锚点重新 tail 刷新。
+#   V0.5.1 修两处遗留（审查 L4）：① round_log / gate6 / detail 临时文件原只在正常路径 rm，
+#   die 与 Ctrl-C（INT/TERM trap → exit 130 → EXIT trap）会遗留 /tmp/hunter_sil_*；`cleanup`
+#   开头统一兜底删除。② 启动时若有人绕过 launch 直接改 sil_bridge_params.yaml 为
+#   `sil_clock_source: sim`，下游仍是墙钟 → sil_bridge_agent 启动自检打 WARN（V0.5.1）。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -715,6 +724,12 @@ ros2 launch hunter_bringup hunter_sil.launch.py ${HUNTER_SIL_EXTRA_ARGS:-} \
 LAUNCH_PID=$!
 
 cleanup() {
+  # V0.5.1（L4）：临时文件兜底清理——原 round_log 只在 arm_and_verify 正常路径 rm，
+  #   die / Ctrl-C（INT/TERM trap → exit 130 → EXIT trap）会遗留 /tmp/hunter_sil_*。
+  #   必须在下面任何 early return（systemd 单元在跑 / 已无桥接进程）之前执行。
+  rm -f "${TMPDIR:-/tmp}/hunter_sil_round.$$.log" \
+        "${TMPDIR:-/tmp}/hunter_sil_gate6.$$" \
+        "${TMPDIR:-/tmp}/hunter_sil_detail.$$" 2>/dev/null || true
   if kill -0 "$LAUNCH_PID" 2>/dev/null; then
     log "收尾：终止 ros2 launch（pid=$LAUNCH_PID）"
     kill -INT "$LAUNCH_PID" 2>/dev/null || true
@@ -771,13 +786,19 @@ arm_and_verify() {
   #   ⚠ 不可再对整份 $LOG_FILE 做 ③/③a/⑤b 的 grep：长驻脚本跨多轮，旧轮的
   #   `自动巡航已启动` / `SIL 自动巡航…成功` 行会让判据恒真（2026-12-16 现场：
   #   桥接客户端 120/120 超时，脚本却每轮打印「③ 巡航已发起（桥接自动巡航）」）。
+  #   V0.5.0：切片必须**每次判据前重新 tail**——日志在 ③/③a 的等待循环期间仍在增长，
+  #   一次性快照看不到之后写入的巡航行（2026-12-17 实测 ③a 假阴性根因）。
   round_log="${TMPDIR:-/tmp}/hunter_sil_round.$$.log"
-  : >"$round_log"
+  round_slice() {
+    if [ -n "${rnd_ln:-}" ]; then
+      tail -n +"$rnd_ln" "$LOG_FILE" >"$round_log" 2>/dev/null || : >"$round_log"
+    else
+      : >"$round_log"
+    fi
+  }
   rnd_ln="$(grep -nF "SIL 会话开始：sim_id=${sim_id}" "$LOG_FILE" 2>/dev/null \
     | tail -n 1 | cut -d: -f1)"
-  if [ -n "${rnd_ln:-}" ]; then
-    tail -n +"$rnd_ln" "$LOG_FILE" >"$round_log" 2>/dev/null || : >"$round_log"
-  fi
+  round_slice
 
   # ---- ③ 自动发起巡航（把仿真端的 30s 首帧控制窗口从人工时机中解耦）----
   if [ "$do_arm" -eq 1 ]; then
@@ -790,8 +811,10 @@ arm_and_verify() {
     # V0.4.1：判据只认**当轮切片**里桥接自己打的排队/成功行，且成功行必须带当轮
     #   sim_id。原 `grep -q "自动巡航已启动"`（auto_mission 的输出）分支已删——
     #   它让 bridge_armed 恒 1，兜底 ros2 service call 从未执行（2026-12-16 现场）。
+    round_slice
     if grep -qE "SIL 自动巡航已排队|SIL 自动巡航：调用 .* 成功" "$round_log" 2>/dev/null; then
       for _ in $(seq 1 16); do
+        round_slice
         if grep -E "SIL 自动巡航：调用 .* 成功" "$round_log" 2>/dev/null | tail -n 1 \
             | grep -q "sim_id=${sim_id}"; then
           bridge_armed=1; break
@@ -855,6 +878,8 @@ if [ "$do_arm" -eq 1 ]; then
   started_line=""
   for _ in $(seq 1 10); do
     # V0.4.1：取当轮切片里的**最后一条**（原 `grep -m1` 对全日志取首条 = 首轮旧行）
+    # V0.5.0：grep 前刷新切片（一次快照看不到等待期间写入的「自动巡航已启动」）
+    round_slice
     started_line="$(grep '自动巡航已启动' "$round_log" 2>/dev/null | tail -n 1 || true)"
     [ -n "$started_line" ] && break
     sleep 0.5
@@ -957,6 +982,7 @@ if [ "$do_arm" -eq 1 ] && [ -n "${node_speed:-}" ]; then
       >/dev/null 2>&1 || warn "     重发失败（服务 10s 无响应，按 ④ 的 a)/d) 两项查）"
     for _ in $(seq 1 8); do
       sleep 0.5
+      round_slice
       node_speed="$(grep '自动巡航已启动' "$round_log" 2>/dev/null | tail -n 1 \
         | sed -n 's/.*直行速度上限 \([0-9.][0-9.]*\) m\/s.*/\1/p')"
       [ -n "$node_speed" ] && [ -n "$file_speed" ] && num_eq "$node_speed" "$file_speed" && break

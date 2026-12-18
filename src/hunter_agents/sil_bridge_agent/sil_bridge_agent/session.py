@@ -59,6 +59,12 @@ STREAM_LOG_PREFIX = "SIL 数据｜"
 #: 未收到的流以 0 计，出现过的其它流也会并入 recv）。
 QUALITY_STREAMS = ("lidar", "rgb", "depth", "imu", "ego_state")
 
+#: V0.5.1（L2）：控制帧携带 `quality` 快照的间隔上限（秒）。
+#: 20Hz 控制帧不逐帧带完整快照（5 流×3 int + 2 标量 → 带宽/序列化浪费）：
+#: 首帧、stop 零速收尾帧与每满间隔一帧携带（快照为累计值，latest-wins 不丢计数）；
+#: 规范 §5.3 已注明该上限。``<=0`` 关闭节流（逐帧携带，联调/兼容用）。
+QUALITY_SEND_INTERVAL_S = 1.0
+
 #: 仿真时钟“推进”的浮点容差（相邻 sim_ts 差值需大于此值才算前进）。
 _CLOCK_ADVANCE_EPS_S = 1e-9
 
@@ -163,6 +169,7 @@ class SessionState:
         watchdog_ms: 传感器断流阈值（毫秒），<=0 表示关闭看门狗（仅联调用）。
         sim_id_filter: 只接受该 sim_id 的会话（空串=接受首个 boot 帧）。
         stale_log_interval_s: 断流告警限频间隔。
+        quality_interval_s: 控制帧 `quality` 快照携带间隔（秒，V0.5.1 L2；<=0 逐帧携带）。
     """
 
     def __init__(
@@ -171,11 +178,13 @@ class SessionState:
         watchdog_ms: int = DEFAULT_WATCHDOG_MS,
         sim_id_filter: str = "",
         stale_log_interval_s: float = STALE_LOG_INTERVAL_S,
+        quality_interval_s: float = QUALITY_SEND_INTERVAL_S,
     ) -> None:
         self._lock = threading.RLock()
         self._watchdog_s = max(0.0, float(watchdog_ms) / 1000.0)
         self._sim_id_filter = str(sim_id_filter or "")
         self._stale_log_interval_s = max(0.0, float(stale_log_interval_s))
+        self._quality_interval_s = max(0.0, float(quality_interval_s))
 
         self._sim_id = ""
         self._active = False
@@ -209,6 +218,8 @@ class SessionState:
         self._stream_last_seq: Dict[str, int] = {}
         self._sim_clock_advance_wall: Optional[float] = None
         self._sim_clock_stall_max_ms = 0.0
+        # V0.5.1（L2）：上一次控制帧携带 quality 的墙钟时刻（节流基准）
+        self._last_quality_send_ts: Optional[float] = None
 
     # ── 只读视图 ────────────────────────────────────────────────────────────
 
@@ -351,6 +362,7 @@ class SessionState:
         self._stream_last_seq.clear()
         self._sim_clock_advance_wall = None
         self._sim_clock_stall_max_ms = 0.0
+        self._last_quality_send_ts = None
 
     # ── 帧准入 ──────────────────────────────────────────────────────────────
 
@@ -511,6 +523,21 @@ class SessionState:
 
     # ── 控制回传 ────────────────────────────────────────────────────────────
 
+    def _control_quality_locked(
+        self, now: float, *, force: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """控制帧 `quality` 快照（附带 1Hz 节流，V0.5.1 L2；调用方持锁）。
+
+        首次控制帧、``force``（stop 零速收尾帧）或距上次携带已满
+        ``quality_interval_s`` 时返回快照并刷新计时；其余帧返回 None（帧里不写键）。
+        快照为累计值，仿真端 latest-wins 保留最近一次，降频不丢计数。
+        """
+        if not force and self._last_quality_send_ts is not None:
+            if (now - self._last_quality_send_ts) < self._quality_interval_s:
+                return None
+        self._last_quality_send_ts = now
+        return self.quality_snapshot(now)
+
     def pop_control(
         self,
         linear_x: float,
@@ -522,6 +549,8 @@ class SessionState:
         * 会话活跃：按入参构造，seq 严格递增（仿真端按 seq 去重）。
         * stop 待收尾：**强制零速**并消耗掉该待办（恰好一帧），之后返回 None。
         * 未 boot / 已收尾：None。
+        * V0.5.1（L2）：``quality`` 快照按 ``quality_interval_s``（默认 1s）节流携带，
+          首帧与 stop 零速收尾帧必带；其余帧省略该键（仿真端保留最近一次快照）。
         """
         now = time.time() if now is None else now
         with self._lock:
@@ -532,7 +561,7 @@ class SessionState:
                 return build_control_frame(
                     0.0, 0.0, self._seq, int(now * 1e9),
                     sim_ts=self._last_sim_ts, step_id=self._last_step_id,
-                    quality=self.quality_snapshot(now),
+                    quality=self._control_quality_locked(now, force=True),
                 )
             if not self._active or not self._sim_id:
                 return None
@@ -541,7 +570,7 @@ class SessionState:
             return build_control_frame(
                 linear_x, angular_z, self._seq, int(now * 1e9),
                 sim_ts=self._last_sim_ts, step_id=self._last_step_id,
-                quality=self.quality_snapshot(now),
+                quality=self._control_quality_locked(now),
             )
 
     def control_pending(self) -> bool:

@@ -8,7 +8,9 @@
 * ``build_control_frame`` 的 ``quality`` 可选键（缺省时旧键集逐字节不变）；
 * ``SessionState.quality_snapshot``：recv/drop/seq_gaps/clock_stalled_ms 口径与
   HunterCore ``carla_edge_control.schema.json`` 结构对齐（additionalProperties=false）；
-* ``pop_control`` 正常帧与 stop 零速帧均携带 ``quality``。
+* ``pop_control`` 正常帧与 stop 零速帧均携带 ``quality``；
+* V0.5.1 L2：``quality`` 按 1Hz 节流携带，首帧与 stop 零速帧必带、间隔内省略
+  （仿真端 latest-wins 保留最近一次）。
 """
 from __future__ import annotations
 
@@ -245,3 +247,52 @@ def test_stop_zero_speed_frame_carries_quality() -> None:
     assert frame["linear_x"] == 0.0 and frame["angular_z"] == 0.0
     assert "quality" in frame
     assert set(frame["quality"]) == {"recv", "last_sim_ts", "clock_stalled_ms"}
+
+
+# ---------------------------------------------------------------------------
+# V0.5.1 L2：quality 1Hz 节流
+# ---------------------------------------------------------------------------
+def test_pop_control_quality_throttled_to_1hz() -> None:
+    """首帧必带；1s 内后续帧不写 quality 键；满 1s 再带。"""
+    s = SessionState()
+    s.handle_session(_session("boot", sim_ts=1.0), now=100.0)
+    first = s.pop_control(1.0, 0.0, now=100.0)
+    assert first is not None and "quality" in first
+    mid = s.pop_control(1.0, 0.0, now=100.05)
+    assert mid is not None and "quality" not in mid
+    last = s.pop_control(1.0, 0.0, now=100.999)
+    assert last is not None and "quality" not in last
+    due = s.pop_control(1.0, 0.0, now=101.0)
+    assert due is not None and "quality" in due
+    assert due["quality"]["last_sim_ts"] == 1.0
+    assert due["quality"]["recv"]["lidar"] == {"recv": 0, "drop": 0, "seq_gaps": 0}
+
+
+def test_stop_zero_frame_always_carries_quality_despite_throttle() -> None:
+    """stop 零速收尾帧不受 1Hz 节流限制（收尾快照必须带出）。"""
+    s = SessionState()
+    s.handle_session(_session("boot"), now=100.0)
+    assert "quality" in s.pop_control(1.0, 0.0, now=100.0)
+    s.handle_session(_session("stop"), now=100.05)
+    frame = s.pop_control(1.0, 0.0, now=100.1)
+    assert frame is not None
+    assert frame["linear_x"] == 0.0 and frame["angular_z"] == 0.0
+    assert "quality" in frame
+
+
+def test_quality_throttle_resets_on_session_switch() -> None:
+    """换会话（不同 sim_id boot → 重置状态）：新会话首帧必带 quality。"""
+    s = SessionState()
+    s.handle_session(_session("boot", sim_ts=1.0), now=100.0)
+    assert "quality" in s.pop_control(1.0, 0.0, now=100.0)
+    assert s.handle_session(_session("boot", sim_id=OTHER), now=100.1) == "boot"
+    frame = s.pop_control(1.0, 0.0, now=100.2)
+    assert frame is not None and "quality" in frame
+
+
+def test_quality_interval_zero_disables_throttle() -> None:
+    """quality_interval_s<=0：关闭节流，逐帧携带（联调/兼容）。"""
+    s = SessionState(quality_interval_s=0.0)
+    s.handle_session(_session("boot"), now=100.0)
+    assert "quality" in s.pop_control(1.0, 0.0, now=100.0)
+    assert "quality" in s.pop_control(1.0, 0.0, now=100.01)

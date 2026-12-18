@@ -7939,20 +7939,35 @@ sudo systemctl start hunter-edge
 - 新建 `sil_bridge_agent/test/test_v050_clock_quality.py`（纯逻辑）：`SimClockRelay` 空闲/推进/抖动不倒退/watchdog 停发与恢复/`watchdog_ms=0`/reset；`envelope_seq` 合法与非法；`build_control_frame` 无 quality 保旧键集 / 带 quality 写入；`quality_snapshot` 默认符合 schema / `recv`/`drop` 计数 / `seq_gaps` 缺口累加 / `clock_stalled_ms` 历史最大与当前取大 / 会话切换清零 / `pop_control` 携带 quality；stop 零速帧带 quality。
 - `test_sil_bridge_node.py`：新增 `FakeClockMsg` 与 `rosgraph_msgs.msg` 假模块注入；节点级 `/clock` 发布（QoS BEST_EFFORT depth1、会话前不发、sim_ts 推进发、乱序不倒退、停滞停发）；wall 档无 publisher；sim 档 stamp 用 `sim_ts`；`meta.step_id` 回退；quality 键集与限频 drop / 解码失败 drop 计数。
 
+**D. SIL 编排脚本 `hunter_sil_up.sh`（V0.4.1 日志切片缺陷修复）**
+
+- `hunter_bringup/scripts/hunter_sil_up.sh`：`arm_and_verify` 的当轮日志切片 `$round_log` 原在函数开头 `tail` 一次后不再刷新（V0.4.1 引入），此后桥接/`auto_mission` 写进日志的「SIL 自动巡航：调用 … 成功」「`[巡航] 自动巡航已启动`」永不进入切片 ⇒ `bridge_armed` 恒 0（总走 `ros2 service call` 兜底）、③a 恒假阴性「日志里没有『自动巡航已启动』」、⑤b 因 `node_speed` 空被跳过。抽出 `round_slice()`（按同一锚点 `SIL 会话开始：sim_id=<当轮>` 重新 `tail` 刷新），在 ③ 判定/等待循环、③a 循环、⑤b 循环每次 grep 前调用；头部注释补 V0.5.0 修复说明。（2026-12-17 第二轮 sim 档真实会话实测触发，见 §五 7b 实测）
+
 ### 三、验证
 
 - 本机：`py -3.12 -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **217 passed**（V0.4.1 基线 195 + 22 新增，全绿）；涉及 Python 文件 `py_compile` 全通过；`hunter_bringup/test` 4 passed、`vil_guard` 43 passed、`vehicle_ingest` 1 passed。
-- ⚠ 本机未做（Windows 无 ROS2/colcon）：launch 参数传递实测；`/clock` 实机发布与 sim 档全链路时钟贯通；`sil_bridge.launch.py` 的 `additional_env` 经 LaunchConfiguration 实跑；`hunter_kafka/test` 为环境存量 collection error。
+- **车端首跑（2026-12-17，Jetson）**：`python3 -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **27 failed, 190 passed in 104.67s**。27 条失败**全部**是 `caplog` 断言拿到空串（`assert '…' in ''`），同一批日志只以**无格式前缀的裸消息**出现在 `Captured stderr call`（即 `logging.lastResort` 兜底输出，INFO 级整体不输出）——根因是车端 pytest 环境的 logging 捕获未生效（捕获 handler 未挂到 root；`sil_bridge_agent.py` import 期的 `logging.basicConfig(level=INFO, …)` 在 root 已有 handler 时是 no-op，且随后该 handler 被移除），**非业务回归**（业务断言全过，同套用例在开发机 Windows pytest 9.0.2 下 217 passed）。**已修**：`test_sil_bridge_node.py` 新增模块内同名 `caplog` fixture（`_RecordsHandler`/`_CaplogCompat`：handler 直接挂在 `sil_bridge_agent` logger 上，fixture 内设 logger 级别 INFO，`at_level` 显式设/还原级别，`clear()` 清 records，`close()` 还原级别/propagate 并移除 handler），单测不再依赖宿主 pytest logging 插件与全局 logging 配置。本机复验：全量 **217 passed**；`py_compile` 通过；模拟无日志插件的宿主：`py -3.12 -m pytest src/hunter_agents/sil_bridge_agent/test -q -p no:logging -k "not test_kafka_loop_applies_pending_subscribe"` → **105 passed, 1 deselected**。**车端需同步该测试文件后复跑**（期望 217 passed）。
+- **存量时序脆弱（如实记录，本版不改）**：`test_kafka_loop_applies_pending_subscribe` 在 `-p no:logging` 下必现失败——后台 kafka 线程抢先应用 pending 订阅，`_discover_sensor_topic(defer_subscribe=True)` 返回非空，与本次 fixture 改动无关；常规运行下稳定通过（单跑重复 6 次全 pass、全量 217 passed）。
+- ⚠ 本机未做（Windows 无 ROS2/colcon）：launch 参数传递实测；`/clock` 实机发布与 sim 档全链路时钟贯通；`sil_bridge.launch.py` 的 `additional_env` 经 LaunchConfiguration 实跑；`hunter_kafka/test` 为环境存量 collection error。（车端首轮已实测的部分见 §五 各步「实测」行与 §四 未闭环 1。）
+- **编排脚本切片修复验证（2026-12-17）**：☐ **待验**——本机 Windows 无 bash/WSL，未能执行 `bash -n`；需车端 `bash -n src/hunter_bringup/scripts/hunter_sil_up.sh` 通过，并在下一轮仿真会话复跑确认：③ 输出「巡航已发起（桥接自动巡航，sim_id=…）」或兜底后 ③a 输出「③a 节点生效：[巡航] 自动巡航已启动，共 N 个航点，直行速度上限 1.2 m/s」、⑤b 输出「✓ 节点自报 1.2 = 文件 1.2：三层贯通」。
 
 ### 四、未闭环
 
-1. **车端 colcon/ROS2 实机验证**：`ros2 launch hunter_bringup hunter_sil.launch.py sil_clock_source:=sim` —— 验收 `ros2 topic hz /clock` ≈20Hz（BEST_EFFORT depth1）、下游节点 `use_sim_time` 生效且 stamp 与 `/clock` 同仿真时基、上行断流超 `watchdog_ms` 时 `/clock` 停发；默认 `wall` 档行为与 V0.4.1 一致。
-2. **仿真端 S-B1/S-B2（HunterSim V3.12.0）**：`EDGE_LINK_FRAME_BARRIER` 帧屏障与 INVALID 三态判定需与车端 `quality` 联合实跑确认。
+1. **车端 colcon/ROS2 实机验证（2026-12-17 首轮 + 第二轮 sim 档真实会话部分完成，详见 §五 各步「实测」行）**：`ros2 launch hunter_bringup hunter_sil.launch.py sil_clock_source:=sim` —— 验收 `ros2 topic hz /clock` ≈20Hz（BEST_EFFORT depth1）、下游节点 `use_sim_time` 生效且 stamp 与 `/clock` 同仿真时基、上行断流超 `watchdog_ms` 时 `/clock` 停发；默认 `wall` 档行为与 V0.4.1 一致。
+   - **已通过**：停栈；6 包干净重编（45.0s，全员 `Finished`）；install 落盘 7 条 `grep` 全命中 + `py_compile` 通过；参数默认值命中（`sil_clock_source: "wall"`、`clock_topic: "/clock"`、`use_sim_time: false`、`watchdog_ms: 500`）；`hunter_bringup/test` 4 tests 通过；实车 nav 回归（`hunter-edge` active、`/decision_making` `/sensor_fusion` `/data_agent` `/command_agent` 的 `use_sim_time` 均 `False`、`/clock` `Unknown topic`、`/lidar_points` stamp `sec: 1797495585` 墙钟 epoch）；`wall`/`sim` 两档 `hunter_sil_up.sh` 起栈常驻待命 + Ctrl+C 收尾正常；步骤 8 收尾后 `hunter-can`/`hunter-edge` 均 active。
+   - **仍缺 ①：车端单测复跑**——同步本机修复后的 `test_sil_bridge_node.py`（caplog 兼容 fixture）后 `python3 -m pytest src/hunter_agents/sil_bridge_agent/test -q` 期望 217 passed（首跑 190 passed / 27 failed 全为 caplog 宿主环境项，见 §三）。
+   - **部分完成（2026-12-17 第二轮，sim 档真实会话 `sim-20261217083944-aef9e2cf` / scene `002e8a81-d062-4e82-8e6f-4dbabeabe73b` / `Town06`）**：轮次自动发现→实名订阅→会话建立→上行五流收发→`/cmd_vel` 20Hz→下行 `edge_control` 20.0Hz（末值 v=1.20 ω=0.50、发送/投递失败 0）已跑通（详数据见 §五 7b 实测）；**仍缺**：
+     - 判据 1~5 **未观测**：`[时钟纪律]` 横幅（`LogInfo` 落在 `/tmp/hunter_sil_up.log`，本轮终端未导出）、`/clock` 发布者/QoS/≈20Hz/单调不倒退/断流停发、下游 7 节点 `use_sim_time=true`、`/lidar_points` stamp 与 `/clock` 同仿真时基——需按 7b 末列补取证命令复核；
+     - 判据 6 后半「车辆按航点移动」**未通过**：仿真端 SIL 面板「控制链路：零速待运行」（红），自车速度 0 m/s、位置 x=583.56 y=61.73 在 3 张截图（进度 24.2%→84.0%→94.3%）不变；仿真日志 `INVALID(data_barrier_linear)`（`step_id=766`）、`182 ms/frame (> 120 ms budget)` 过载、Kafka `carla-edge-control` 组重平衡（详见未闭环 2）；
+     - 判据 7 仿真端/平台收帧侧**未取证**（`control_received`、`quality` schema 校验无报错/无 DLQ、`recv/drop/seq_gaps` 与车端 `SIL 数据｜` 对账）；
+     - 质量隐患：上行成簇周期 ≤~1.8s（点云/彩色图/IMU/自车真值四流「⚠ 距上次到达超看门狗」，隔≤1835~1849ms、距上次 1414~1418ms），`watchdog_ms=500` ⇒ sim 档下 `/clock` 会随成簇间歇停发，需与仿真端共同排查。
+   - **仍缺 ③：步骤 6 回归附加项未提交**——`hunter-kafka-check`、`hunter_status.sh` 关键段、`/safety/state` `/chassis/state` `/perception/fused_objects` 频率对比本轮日志中未见执行记录，需补跑留档。
+2. **仿真端 S-B1/S-B2（HunterSim V3.12.0）**：`EDGE_LINK_FRAME_BARRIER` 帧屏障与 INVALID 三态判定需与车端 `quality` 联合实跑确认。**2026-12-17 首轮联合实跑（sim 档 `sim-20261217083944-aef9e2cf`）已出现**：仿真端面板「控制帧 已到达（非零帧率）、控制超时 17~37ms、ω 0.50 rad/s」、车端发送/投递失败均 0，却同时显示「控制链路：零速待运行」（红）且车辆未动；仿真日志含 `INVALID(data_barrier_linear)`（`step_id=766`）。是否即 S-B1 帧屏障 fail-safe 置零速、其输入（`step_id`/`quality`/上行帧龄/控制帧 `sim_ts`）如何判定，需 HunterSim 侧给出判定定义与完整日志后再定责（车端发出内容已由桥接 ⑦「下行 … v=1.20 ω=0.50 发送失败=0 投递失败=0」证明）。
 3. **平台端 C-B1/C-B2（HunterCore V1.30.0）**：契约 `quality_flags`/`verdict`/`invalid_reasons` 消费端联动验证。
 
 ### 五、实机部署步骤（V0.5.0 上车 runbook）
 
-> 适用：已部署 V0.4.1 的实车（Jetson `~/HunterEdge` 工作空间，`hunter-edge.service` 常驻 nav 模式）。本版**无任何 C++ 改动**：只改 `sil_bridge_agent`（纯 Python）与 `hunter_bringup` / `decision_making` / `command_agent` / `data_agent` / `health_monitor` 五个包的 launch 文件（新增 `use_sim_time` 声明，**默认 `false`**）。**实车 nav 模式行为与 V0.4.1 逐字一致**（新参数默认值即旧行为）；本版新功能（`sil_clock_source=sim` 双档时钟 + `/clock` 中继 + 控制帧 `quality`）**只在 SIL 联调启用**，实车严禁带 SIL launch / `sil-bridge.service` 上路。上车分两段：步骤 0~6 实车 nav 回归，步骤 7 同一工作空间 SIL 双档联调验收，步骤 8 收尾恢复实车，步骤 9 回滚。⚠ 本节为 2026-12-17 待执行 runbook：判据未实机跑过不得标「已验证」，执行后逐项回填「实测」行。
+> 适用：已部署 V0.4.1 的实车（Jetson `~/HunterEdge` 工作空间，`hunter-edge.service` 常驻 nav 模式）。本版**无任何 C++ 改动**：只改 `sil_bridge_agent`（纯 Python）与 `hunter_bringup` / `decision_making` / `command_agent` / `data_agent` / `health_monitor` 五个包的 launch 文件（新增 `use_sim_time` 声明，**默认 `false`**）。**实车 nav 模式行为与 V0.4.1 逐字一致**（新参数默认值即旧行为）；本版新功能（`sil_clock_source=sim` 双档时钟 + `/clock` 中继 + 控制帧 `quality`）**只在 SIL 联调启用**，实车严禁带 SIL launch / `sil-bridge.service` 上路。上车分两段：步骤 0~6 实车 nav 回归，步骤 7 同一工作空间 SIL 双档联调验收，步骤 8 收尾恢复实车，步骤 9 回滚。**2026-12-17 首轮实机执行结论**：步骤 1/2/3/5/6/8 通过（步骤 2 需 `sudo rm`、步骤 6 回归附加项未提交）；步骤 4 车端首跑 190 passed / 27 failed（全部为 caplog 宿主环境项，已在本机修复为模块内同名 fixture，车端待同步复跑 217 passed）；步骤 7a/7b 仅完成起栈烟测（无仿真会话，sim 档新功能均未验到，待有场景复跑）；步骤 9 回滚未执行。判据未实跑通过的项不得标「已验证」；各步实测值见对应「实测」行。**2026-12-17 第二轮（sim 档真实会话 `sim-20261217083944-aef9e2cf`）**：7b 判据 6 前半链路跑通（轮次自动发现/会话/五流/`/cmd_vel` 20Hz/下行 `edge_control` 20Hz v=1.20 ω=0.50 无失败），但「车辆按航点移动」未通过（仿真端「控制链路 零速待运行」+ `INVALID(data_barrier_linear)`），判据 1~5、7 未取证；本轮暴露并修复了 `hunter_sil_up.sh` 切片不刷新的 ③a 假阴性（见 §二 D、§三）。
 
 **步骤 0·上线顺序与前置核对（任一不过即停）**
 
@@ -7971,8 +7986,10 @@ sudo systemctl start hunter-edge
 ```bash
 sudo systemctl stop hunter-edge
 systemctl is-active hunter-edge                # 应为 inactive（TimeoutStopSec=60，等它自然退出，勿 kill -9）
-pgrep -af 'decision_making|data_agent_node'    # 应为空
+pgrep -af 'decision_making|data_agent_node|auto_mission_node'    # 应为空（auto_mission_node 为 nav 栈子进程）
 ```
+
+> 实测坑（2026-12-17）：`hunter-edge.service` 以 root 运行，其拉起的 `auto_mission_node` 属 root；普通用户 `kill -INT <pid>` 会报 `Operation not permitted`，停栈残留须 `sudo kill -INT <pid>`（对该 PID 发 SIGINT 即走零速收尾）。
 
 SIL 联调前（按 `Deployment_Guide.md` §9.4 ①，实车栈与 SIL 栈不得并存）：
 
@@ -7982,12 +7999,14 @@ sudo systemctl stop hunter-edge hunter-can remote-agent
 pgrep -af 'hunter_sil.launch.py|sil_bridge_node|auto_mission_node'   # 应为空；有残留按 V0.2.16 逻辑对其 PID kill -INT（补零速），不退再 kill -TERM
 ```
 
+> **必须先停 `hunter-edge` 再起 SIL 栈**：步骤 6 起来的是实车 nav 栈，与 SIL 栈不得并存。实测教训（2026-12-17）：步骤 6 之后直接起 7a 而未重跑本段，实车 nav 的 `auto_mission_node`（root 属主）一直留到步骤 8 才被发现，须 `sudo kill -INT` 清理（见步骤 7 与步骤 8 实测）。
+
 **步骤 2·干净重编受影响包（全 Python/launch，无 C++ 改动）**
 
 ```bash
 cd ~/HunterEdge
 source /opt/ros/humble/setup.bash
-rm -rf build/sil_bridge_agent install/sil_bridge_agent \
+sudo rm -rf build/sil_bridge_agent install/sil_bridge_agent \
        build/hunter_bringup install/hunter_bringup \
        build/decision_making install/decision_making \
        build/command_agent install/command_agent \
@@ -8001,6 +8020,7 @@ colcon build --symlink-install --packages-select \
 - 为什么清目录：launch/config 经 install `share/` 落盘，增量构建可能因 mtime 跳过（防「装的是旧 launch」空编译陷阱）。
 - `hunter_bringup` 必须重编（`hunter_sil.launch.py` 的 `sil_clock_source`、`perception.launch.py`/`description.launch.py`/`data_agent.launch.py` 的 `use_sim_time` 均从 install 侧加载）；`decision_making`/`command_agent`/`data_agent`/`health_monitor` 的 launch 同理；`sil_bridge_agent` 的 `sil_bridge_params.yaml` 与 `sil_bridge.launch.py` 也走 install。
 - **实车 nav 路径未改**：`hunter_autonomous_nav.launch.py` 不传 `use_sim_time`，子 launch 新参数默认 `false`，实车行为零变化。
+- **实测（2026-12-17）**：普通 `rm -rf` 在 `install/health_monitor/share/health_monitor/launch/__pycache__/health_monitor.launch.cpython-310.pyc` 报 `Permission denied`（曾以 root 运行 launch 生成 root 属主 pycache），故命令改为 `sudo rm -rf`，改后成功；重编 6 包全部 `Finished`：`Summary: 6 packages finished [45.0s]`（`command_agent 2.79s`、`sil_bridge_agent 2.78s`、`hunter_bringup 2.81s`、`decision_making 26.4s`、`health_monitor 31.7s`、`data_agent 44.3s`，无 `Failed`）。
 
 **步骤 3·新代码入 install 核对（防空编译假成功）**
 
@@ -8016,6 +8036,7 @@ python3 -m py_compile src/hunter_agents/sil_bridge_agent/sil_bridge_agent/{sessi
 ```
 
 - 判据：前七条全部命中（任一无输出 = install 侧仍是旧文件，回步骤 2 清目录重编）；`py_compile` 无输出、rc=0。
+- **实测（2026-12-17）**：七条 `grep` 全部命中（`hunter_sil.launch.py` 命中 `choices=['wall','sim']` 声明行；`perception.launch.py` 命中 `ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)`；`decision_making`/`data_agent`/`command_agent`/`health_monitor` 的 launch 均命中 `use_sim_time` 声明与传参；`sil_bridge_params.yaml` 命中 `sil_clock_source` 注释/键）；`py_compile` 无输出（rc=0）。
 
 **步骤 4·单测验收**
 
@@ -8027,6 +8048,7 @@ python3 src/hunter_bringup/test/test_hunter_sil_round_wait.py    # 期望 ROUND_
 
 - 判据：`sil_bridge_agent` **217 passed**（V0.4.1 基线 195 + 本版 22 条新增：`test_v050_clock_quality.py` 与 `test_sil_bridge_node.py` 新用例）；`hunter_bringup/test` 4 passed。
 - 若车端 Python 环境未装 pytest，可用既有 venv / `pytest-3` 跑同一命令；确无测试环境时以开发机同命令 217 passed 为准并在现场记录注明，**不得跳过不记**。本版无 C++ gtest 新增（`test_virtual_constraint`/`test_safety_segment` 为存量项，不属本版门禁）。
+- **实测（2026-12-17）**：`hunter_bringup/test/test_hunter_sil_round_wait.py` → `ROUND_WAIT_OK: 4 tests` 通过；`sil_bridge_agent` 首跑 **27 failed, 190 passed in 104.67s**——27 条全为 `caplog` 断言得到 `''`（日志只以裸消息落 `Captured stderr`，INFO 级不输出），系车端 pytest logging 捕获环境问题而非业务回归（诊断与修复见 §三）。已在本机给 `test_sil_bridge_node.py` 加模块内同名 `caplog` fixture（Windows 复验 217 passed）；**车端同步该测试文件后须复跑**，期望 **217 passed**（同步：`git pull` 或拷贝 `src/hunter_agents/sil_bridge_agent/test/test_sil_bridge_node.py`；测试文件不在 install 内，无需重编）。
 
 **步骤 5·参数与配置核对**
 
@@ -8041,6 +8063,7 @@ grep -nE 'sil_clock_source|clock_topic|use_sim_time|watchdog_ms' \
 
 - **红线**：不得只改 `sil_bridge_params.yaml` 的 `use_sim_time: true` 或只改 `sil_clock_source` 而不切下游（V0.4.1 事故根因）；整条切换只认 launch 的 `sil_clock_source:=sim`（脚本侧经 `HUNTER_SIL_EXTRA_ARGS="sil_clock_source:=sim"` 透传）。launch 经 `HUNTER_SIL_CLOCK_SOURCE` 环境变量覆盖 YAML，故 `/etc/hunter/sil_bridge_params.yaml`（若 `HUNTER_SIL_CONFIG` 自定义）无需改；但手工直接跑 `sil_bridge_node --config` 不经 launch 时无该环境变量，会按 YAML 默认 `wall`。
 - SIL 联调前置：`/etc/hunter/sil_waypoints.yaml` 及其 `.d/` 属主须为运行桥接的用户（否则 boot 装载 Permission denied，沿用 `Deployment_Guide.md` §9.4 约束）。
+- **实测（2026-12-17）**：`grep` 命中 `watchdog_ms: 500`（36 行）、`sil_clock_source: "wall"`（46 行）、`clock_topic: "/clock"`（48 行）、`use_sim_time: false`（58 行），与期望一致。
 
 **步骤 6·实车 nav 回归起栈与判据**
 
@@ -8062,10 +8085,11 @@ ros2 topic echo /lidar_points --once --field header.stamp   # 秒数为墙钟 ep
 
 - 判据：全部 `use_sim_time=False`（实车默认墙钟，与 V0.4.1 一致）；无 `/clock` 发布者。
 - 回归：`hunter-kafka-check`（退出码 0）、`bash src/hunter_bringup/scripts/hunter_status.sh` 关键节点/话题/资源段与升级前一致；`/safety/state`、`/chassis/state`、`/perception/fused_objects` 频率与升级前一致（本版未碰实车数据链，应零变化）。存量项（`hunter_status.sh` 的 `hunter_ros2 [FAIL]`、`/health [WARN]`、未装 `sqlite3` 等，见 V0.4.0 实测）不作为本版回归判据。
+- **实测（2026-12-17）**：`systemctl is-active hunter-edge` → `active`；`/decision_making`、`/sensor_fusion`、`/data_agent`、`/command_agent` 的 `use_sim_time` 均 → `Boolean value is: False`；`ros2 topic info /clock -v` → `Unknown topic '/clock'`（无发布者）；`ros2 topic echo /lidar_points --once --field header.stamp` → `sec: 1797495585` / `nanosec: 147070408`（墙钟 epoch）。**未提交**：`hunter-kafka-check`、`hunter_status.sh`、三条话题频率对比本轮日志无记录，需补跑留档。
 
 **步骤 7·SIL 双档联调验收（仅联调环境；先确认步骤 0①② 平台/仿真端版本）**
 
-先按 `Deployment_Guide.md` §9.4 起仿真端（CARLA + HunterSim ≥ V3.12.0），再在车端切换时钟档。
+先按 `Deployment_Guide.md` §9.4 起仿真端（CARLA + HunterSim ≥ V3.12.0），再在车端切换时钟档。**起 SIL 栈前必须执行步骤 1 下半**（`sudo systemctl stop hunter-edge hunter-can remote-agent` 并 `pgrep -af 'hunter_sil.launch.py|sil_bridge_node|auto_mission_node'` 为空）：步骤 6 起的实车 `hunter-edge` 若不停，其 root 属主的 `auto_mission_node` 会与 SIL 栈并存并残留到收尾（2026-12-17 实测教训）。
 
 7a. **`wall` 档（默认，须逐项回归与 V0.4.1 一致）**：
 
@@ -8079,6 +8103,7 @@ bash src/hunter_bringup/scripts/hunter_sil_up.sh
 - `ros2 param get /sensor_fusion use_sim_time` → `False`；
 - `ros2 topic echo /lidar_points --once --field header.stamp` 秒数为墙钟 epoch（~1.79e9），非仿真经过秒；
 - 巡航闸门沿用 V0.4.1：脚本 ③~⑦（`SIL 自动巡航：…成功`、`/cmd_vel` 非零、⑥/⑦ 无 ×）通过 ⇒ 证明新增参数默认值未破坏既有链路。
+- **实测（2026-12-17）**：**仅完成起栈烟测**——脚本正常起栈并常驻待命（`① 栈已起（pid=61277）`、`⏳ SIL 待命：栈已就绪`），桥接心跳 `SIL 待命：车端已就绪，随时接收仿真端下发的新场景…（订阅=未订阅（等待新场景），可见 49 轮，最新=sim-20261217030536-8be9206b（创建于 18914s 前），巡检 #6，自动巡航=开）`；本轮无仿真会话：`SIL 数据｜` 明细 5 流收 0 帧（整场未收到帧）、下行 `/cmd_vel` 0 帧、`会话=无 活跃=否`（心跳与明细口径差异属无实名订阅时明细显示口径）；Ctrl+C 收尾 ⑥（ESTOP 三源 0；`深度未就绪 1` 属启动噪声）/⑦ 正常输出。launch 横幅、`/clock`、`use_sim_time=False` 核对与巡航闸门**未验**，待有仿真场景复跑。
 
 7b. **`sim` 档（本版新功能，整条切换）**：
 
@@ -8098,6 +8123,12 @@ HUNTER_SIL_EXTRA_ARGS="sil_clock_source:=sim" bash src/hunter_bringup/scripts/hu
 5. **断流停发**：仿真端会话 stop 或上行信封停滞 > `watchdog_ms`(0.5s) 后 `/clock` 停发（`ros2 topic hz /clock` 无输出/超时），恢复上行后继续发布且 `clock` 单调不倒退；
 6. **链路跑通**：`ros2 topic hz /cmd_vel` 非零、`/perception/fused_objects` 非零、车辆按航点移动（判据同 7a）。⚠ 若选了 `sim` 而 `/clock` 无发布者，整栈定时器会静默停摆（所有话题静止且无报错），排查首看 `ros2 topic hz /clock`；
 7. **E-B `quality`**：仿真端面板/日志 `control_received > 0` 且控制帧带 `quality` 对象（`recv.lidar/rgb/depth/imu/ego_state` 的 `recv`/`drop`/`seq_gaps`、`last_sim_ts`、`clock_stalled_ms`；正常帧与 stop 零速帧均带）；仿真端/平台按 HunterCore V1.30.0 schema 收帧无 `additionalProperties` 报错、无 DLQ 新增；车端旁证：桥接日志 `SIL 数据｜…` 明细的 `本窗限频丢`/`被拒帧`/解码失败计数与仿真端 `drop` 能对上。
+- **实测（2026-12-17 首轮，仅起栈烟测）**：`HUNTER_SIL_EXTRA_ARGS="sil_clock_source:=sim"` 起栈正常、常驻待命（`① 栈已起（pid=62094）`；心跳 `可见 49 轮，最新 …（创建于 19010s 前）` 超龄跳过，保持零订阅待命）；本轮无仿真会话，判定 1~7 **全部未验**：终端未见 `[时钟纪律]` 横幅（该 `LogInfo` 落在 `/tmp/hunter_sil_up.log`，本轮未导出核对）、`/clock` 无发布者（按设计 `/clock` 仅在 sim 档且会话 active 时发布，非故障）、下游 `use_sim_time=true` 未核对、同仿真时基/断流停发/单调不倒退/`quality` 均无数据可验；Ctrl+C 收尾 ⑥（ESTOP 三源 0）/⑦ 正常。
+- **实测（2026-12-17 第二轮，真实会话 `sim-20261217083944-aef9e2cf` / scene `002e8a81-d062-4e82-8e6f-4dbabeabe73b` / map `Town06` / watchdog=500ms）**：
+  - **已验到（车端链路）**：栈起 pid=63608 常驻待命后自动发现新轮（可见 49→50 轮，最新 `sim-20261217083944-aef9e2cf` 创建于 11s 前，巡检 #22）→ 实名订阅 `carla.sim-20261217083944-aef9e2cf.edge_sensor`（此前先绑到已停写旧轮 `sim-20261217030536-8be9206b` 触发「SIL 旧轮警示」，属设计内收敛）；② `② 会话已建立：sim_id=sim-20261217083944-aef9e2cf scene=… map=Town06 watchdog=500ms`；③ `ros2 service call /auto_mission/start_mapping_cruise` 第 1 次尝试 `success=True`（⚠ 走脚本兜底：桥接 `SIL 自动巡航：调用 … 成功` 虽由桥接打出但未进切片 ⇒ `bridge_armed` 恒 0，属 §二 D 的脚本判定缺陷，非业务失败）；③a 报「日志里没有『自动巡航已启动』」为**假阴性**（根因同 §二 D）；④ `/cmd_vel` `average rate: 20.001`；⑤ 活动 yaml `cruise_max_speed = 1.2` = 仓库模板 1.2（一致）；⑥ 起栈首判 ESTOP 三源全 0（`/chassis/state 断流 0｜急停 0｜底盘故障 0｜[巡航] 已暂停 0`；点云超时 4 / 图像超时 4 / 深度未就绪 1，未达阈值 10/5）；⑦ 16:40:15 明细：`订阅=carla.sim-…edge_sensor（实名）分区=3 会话=sim-… 活跃=是 被拒帧=0 限频丢={'lidar': 3, 'ego_state': 5}`；点云 收/发 21(2.1Hz) 累计 24/24/0、彩色图 8(0.8Hz) 10/10/0、深度图 6/5(0.6/0.5Hz) 7/6/0、IMU 49(4.9Hz) 52/52/0、自车真值 41(4.1Hz) 47/47/0；ROS 订阅者 `lidar=1 rgb=1 depth=1 imu=1 chassis=3 odom=3 lio_odom=1`、`/cmd_vel 发布者=1`；下行 `/cmd_vel→carla.…edge_control` 帧=202(20.0Hz) 末值 `v=1.20 ω=0.50` 发送失败=0 投递失败=0。场景 ~218.6s 到期结束（约 16:43:33）后，16:44:16 桥接打「SIL 链路：无会话（订阅=…，巡检 #280，上次巡检 3.6s 前）——等待仿真 session boot 帧」，属场景结束后的正常待命态。
+  - **未验到（判据 1~5、7）**：① 横幅 `[时钟纪律]`（落在 `/tmp/hunter_sil_up.log`，本轮终端未导出）；② `/clock` 发布者/QoS/≈20Hz/单调不倒退/断流停发；③ 下游 7 节点 `use_sim_time=true`；④ `/lidar_points` stamp 与 `/clock` 同仿真时基；⑤ 仿真端/平台收帧侧 `quality` schema 校验（`control_received > 0`、`recv/drop/seq_gaps` 对账、无 DLQ）。**补取证命令**：`grep -nE '时钟纪律|SIL 时钟源' /tmp/hunter_sil_up.log`、`ros2 topic info /clock -v`、`ros2 topic hz /clock`、`ros2 param get /sensor_fusion use_sim_time`（及 `/lidar_perception` `/vision_perception` `/decision_making` `/data_agent` `/command_agent` `/auto_mission_node`）、`ros2 topic echo /lidar_points --once --field header.stamp`、`ros2 topic echo /clock --once`。
+  - **未通过（判据 6 后半「车辆按航点移动」）**：车端已按 20Hz 发控制帧、仿真端「控制帧 已到达（非零帧率）、控制超时 17~37ms、ω 0.50 rad/s」，但仿真端 SIL 链路面板「控制链路：零速待运行」（红），自车速度 0 m/s、位置 x=583.56 y=61.73 在 3 张截图（进度 24.2%→84.0%→94.3%，仿真时间 52.8→184.7→206.2 / 218.6s）不变；仿真机日志见 `INVALID(data_barrier_linear)`（`step_id=766`）、`182 ms/frame (> 120 ms budget)` 过载 WARN、Kafka consumer group `carla-edge-control` 反复 `Failed to join group … MemberIdRequiredError`（至 16:40:05~08 才 joined/leader/assigned）；仿真端流表实际 Hz 远低于标称（rgb 1.3/2.0、depth 0.6/1.0、lidar 3.1/10、imu 5.7/50、ego_state 5.9/20，限流/超限丢弃 0）。`/perception/fused_objects` 频率本轮未取证。
+  - **质量隐患（存量成簇，sim 档影响放大）**：上游成簇 ~1.8s——点云/彩色图/IMU/自车真值四流带 ⚠「距上次到达超看门狗」（窗口最大间隔 ≤1835~1849ms、距上次 1414~1418ms），深度图窗口最大间隔 2017ms；限频丢 `lidar 3 / ego_state 5`。sim 档下 `watchdog_ms=500` ⇒ `/clock` 会随成簇间歇停发、下游 `use_sim_time` 定时器卡顿（⑥ 点云/图像超时 4 与之吻合）。待下一轮带取证命令复跑本条 1~5、7 项与修复后的 ③/③a/⑤b。
 
 **步骤 8·联调收尾（恢复实车可用状态）**
 
@@ -8114,6 +8145,7 @@ systemctl is-active hunter-can hunter-edge      # 均 active
 ```
 
 - 判据：无残留 `sil_bridge_node`（同组第二个消费者会独吞分区、下轮 300s 空转）；`hunter-edge` 恢复 active 且步骤 6 参数判据（`use_sim_time=False`、`/clock` 无发布者）复查通过。
+- **实测（2026-12-17）**：Ctrl+C 后 `pgrep` 只剩 `auto_mission_node`（pid 60755，参数 `autonomous_nav_params.yaml`，早于 SIL launch 的 61277/62094，属步骤 6 起的实车 nav 栈、root 属主）；`kill -INT 60755` 报 `Operation not permitted`，`sudo kill -INT 60755` 成功；`sil-bridge` 的 stop/disable 条件未命中（未安装/未启用）；`sudo systemctl start hunter-can hunter-edge` 后 `systemctl is-active hunter-can hunter-edge` → `active` / `active`。步骤 6 参数判据复查未提交。
 
 **步骤 9·回滚**
 
@@ -8122,7 +8154,7 @@ sudo systemctl stop hunter-edge
 cd ~/HunterEdge && git log --oneline -3
 # 回退到步骤 0② 记录的基线 commit（或 git revert 本次 V0.5.0 提交，保留历史）
 git checkout <基线 commit>
-rm -rf build/sil_bridge_agent install/sil_bridge_agent build/hunter_bringup install/hunter_bringup \
+sudo rm -rf build/sil_bridge_agent install/sil_bridge_agent build/hunter_bringup install/hunter_bringup \
        build/decision_making install/decision_making build/command_agent install/command_agent \
        build/health_monitor install/health_monitor build/data_agent install/data_agent
 source /opt/ros/humble/setup.bash
@@ -8132,6 +8164,7 @@ sudo systemctl start hunter-edge
 ```
 
 - 回滚后按步骤 6 复验：`use_sim_time` 全 `False`、`/clock` 无发布者、`hunter-kafka-check` 退出码 0。
+- **实测（2026-12-17）**：未执行（本轮无回滚需求；回滚命令中 `rm -rf` 同步骤 2 注意事项已改为 `sudo rm -rf`，避免 root 属主 `__pycache__` 导致 `Permission denied`）。
 - **仅回退 SIL 时钟档、代码保留 V0.5.0**：无需重编/回滚，SIL 默认档即 `wall`（不传 `HUNTER_SIL_EXTRA_ARGS` / 不加 `sil_clock_source:=sim` 即回到 V0.4.1 行为）。
 - 平台侧已升 HunterCore V1.30.0+ 后，旧车端控制帧不带 `quality`（可选键缺省）仍为合法报文，**无需回滚平台**；仿真端是否随车端回退到旧版，按是否继续使用 sim 档/quality 判定决定（见 §四未闭环 2）。
 
@@ -8142,6 +8175,57 @@ sudo systemctl start hunter-edge
 - `README.md`：版本头（V2.65/V0.5.0 + 上一版 V2.64）；§3 模块表 sil_bridge 行补 E-A/E-B；§15.7 改写为双档时钟纪律；§15.8 参数表新增 `sil_clock_source`/`clock_topic` 与 E-B quality 说明块；§15.9 单测 195→217 并补 V0.5.0 判读。
 - `User_Manual.md`：版本头；§6.2 排障表新增【V0.5.0】行；§11.7 第 5 条改写为 V0.5.0 双档时钟纪律（默认 wall / `sil_clock_source:=sim` 整条切换）。
 - `Deployment_Guide.md`：版本头/关联文档/V2.65 变化块；§9.3 参数表补 `use_sim_time` 说明与 `sil_clock_source`/`clock_topic` 两行；§9.4 launch 参数表新增 `sil_clock_source`、补 V0.5.0 双档判读、改写 launch 注记为 `sil_clock_source` 统一注入；§9.7 排障表新增【V0.5.0】行。
+
+---
+
+## V0.5.1（Date：2026-12-17）
+
+**三端设计审查整改（L2 控制帧 `quality` 1Hz 节流 + L4 启动时钟纪律自检与脚本临时文件兜底）**——配套 HunterCore V1.30.1 / HunterSim V3.12.1。本版为**修复/完善（修订号递增）**：无新功能、不新增 ROS 话题/消息、不新增 YAML 键，默认行为与 V0.5.0 一致。
+
+### 一、变更
+
+1. **L2 控制帧 `quality` 按 1Hz 节流（`session.py`）**：
+   - 新增常量 `QUALITY_SEND_INTERVAL_S = 1.0`；`SessionState.__init__(..., quality_interval_s=QUALITY_SEND_INTERVAL_S)`，`quality_interval_s<=0` 退回逐帧携带（旧行为）。
+   - 新增 `_control_quality_locked(now, *, force=False)`（调用方持锁）：**首次控制帧**（`_last_quality_send_ts is None`）、**stop 零速收尾帧**（`force=True`）或距上次携带已满 `quality_interval_s` 时返回 `quality_snapshot(now)` 并刷新计时；其余帧返回 `None`（帧里省略 `quality` 键）。
+   - 快照是**累计值**，仿真端 latest-wins 保留最近一次，降频不丢计数（`recv/drop/seq_gaps`、`last_sim_ts`、`clock_stalled_ms` 口径不变）；换会话 reset 计时。
+2. **L4 启动时钟纪律自检（`sil_bridge_agent.py`）**：
+   - 新增 `_check_clock_discipline()`，在 `run()` 中 `init_ros()` 之后调用：当 `sil_clock_source=sim` 但 `use_sim_time=false` 且环境变量 `HUNTER_SIL_CLOCK_SOURCE`（去空白、小写）≠ `sim`——即**绕过 `hunter_sil.launch.py` 注入、直接改 YAML 或单起桥接**——打一条 WARN：`时钟自检：sil_clock_source=sim 但 use_sim_time=false 且非 hunter_sil.launch.py 注入（HUNTER_SIL_CLOCK_SOURCE!=sim）——若下游节点仍为墙钟，消息将被 TF/融合判为远古时间丢弃；请改用 ros2 launch hunter_bringup hunter_sil.launch.py sil_clock_source:=sim 统一注入 use_sim_time:=true，或整条链路一致切换`。
+   - 正常路径（`hunter_sil.launch.py sil_clock_source:=sim` 经 `HUNTER_SIL_CLOCK_SOURCE=sim` 注入下游 + 桥接）、默认 `wall` 档、或已置 `use_sim_time=true` 均**不告警**；只告警不改变行为。
+3. **L4 脚本退出兜底清临时文件（`hunter_sil_up.sh`）**：
+   - `cleanup()` 开头兜底 `rm -f /tmp/hunter_sil_round.$$.log /tmp/hunter_sil_gate6.$$ /tmp/hunter_sil_detail.$$`（对应 ⓪ 等轮探针、⑥ 断流闸门、⑦ 明细闸门的临时文件），异常/中断退出不再留 `/tmp` 残留。
+4. **测试（M6）**：
+   - `test_v050_clock_quality.py` 新增 4 项 L2 用例（首帧必带 / 1Hz 节流期间省略键 / stop 零速帧 `force` 必带 / 换会话 reset 与 `quality_interval_s<=0` 关闭节流）。
+   - `test_sil_bridge_node.py` 新增 4 项 L4 用例（sim 档未注入告警文案含「时钟自检/use_sim_time/hunter_sil.launch.py」/ `HUNTER_SIL_CLOCK_SOURCE=sim` 不告警 / wall 档不告警 / `use_sim_time=true` 不告警），并补 `caplog` 兼容 fixture。
+
+### 二、验证
+
+- `pytest -q src/hunter_agents/sil_bridge_agent/test` → **225 passed**（V0.5.0 基线 217 + 8 新增；分文件：`test_v050_clock_quality.py`+`test_session.py`+`test_clock_contract.py`+`test_codec.py` 103、`test_sil_bridge_node.py` 110、`test_gen_waypoints.py` 12）。
+- `vil_guard_agent` 43 passed、`vehicle_ingest` 1 passed、`hunter_bringup` 4 passed（`test_hunter_sil_round_wait.py`）。
+- 平台侧配套：HunterCore `verify_data_layer.py` 37 项、`verify_infra.py` 全过、scene-service 556 passed、data-analytics 129 passed；HunterSim `pytest tests -q` 2062 passed / `flake8 src tests` 0 / `mypy src/hunter_sim` strict 97 文件 0 错误。
+
+### 三、未闭环（如实标注）
+
+- 本机 Windows 无 bash/ROS2：`bash -n src/hunter_bringup/scripts/hunter_sil_up.sh` **未跑**、车端 `colcon build` **未重编**、**L2/L4 未实机验证**（均待 Jetson 现场补验：启动日志无 `时钟自检` WARN、控制帧 `quality` 按 1Hz 出现且 stop 帧必带、脚本退出后 `/tmp/hunter_sil_*` 无残留）。
+- `quality_interval_s` 仅作为 `SessionState` 构造参数（默认 1.0），**未暴露为 `sil_bridge_params.yaml` 配置键**；YAML 维持 V0.5.0 键集。
+- `hunter_kafka` 环境存量 collection error 与本版无关，不影响以上读数。
+
+### 四、部署
+
+纯 Python + 脚本改动，无需重编 C++：`colcon build --symlink-install --packages-select sil_bridge_agent hunter_bringup`，停旧进程后重启 SIL 栈即生效；脚本改动直接生效（上车前先 `bash -n src/hunter_bringup/scripts/hunter_sil_up.sh`）。
+
+### 五、兼容性
+
+- `quality` 仍为控制帧**可选键**：V0.5.1 起普通帧多数不带该键、首帧与 stop 帧必带；仿真端 latest-wins 保留最近一次快照，HunterSim ≥V3.12.0 均能消费；V3.12.1 起车端质量并入 `edge_side` 参与 INVALID 判定。
+- 旧仿真端（<V3.12.0）无 `sim_ts` 时 sim 档仍自动回退墙钟；旧平台不受影响（V0.5.1 不改任何上行/下行 schema）。
+- 回滚：回退代码重编重启即可，无需改配置。
+
+### 六、文档同步
+
+三册版本头升 **V2.66**（基线 V0.5.1）：
+
+- `README.md`：版本头（V2.66/V0.5.1 + 上一版 V2.65）；§15.2 单测计数改 225 项（V0.5.1）；§15.7 补 V0.5.1 启动时钟自检 WARN；§15.8 E-B 注记补 1Hz 节流与首帧/stop 必带；§15.9 单测 217→225 并补 V0.5.1 判读块。
+- `User_Manual.md`：版本头；§6.2 排障表新增【V0.5.1】行；§11.7 第 5 条补 V0.5.1 启动自检 WARN 读法。
+- `Deployment_Guide.md`：版本头/关联文档（V2.66、V0.0.1~V0.5.1）/V2.66 变化块；§9.3 参数表下补 V0.5.1 质量节流注记；§9.4 补 V0.5.1 判读块；§9.7 排障表新增【V0.5.1】行。
 
 
 

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import json
 import logging
@@ -490,6 +491,64 @@ def _sil_fakes_per_test():
     """
     _install_fakes()
     yield
+
+
+# ---------------------------------------------------------------------------
+# 日志捕获（自给自足，不依赖宿主 pytest logging 插件把 handler 挂到 root）
+# ---------------------------------------------------------------------------
+# V0.5.0 车端实测（Jetson / Ubuntu 22.04）：同一套用例本机 Windows（pytest 9.0.2）
+# 217 passed，车端却 27 failed——所有 caplog 断言都拿到 ''，日志只以**裸消息**落到
+# stderr（lastResort，无 basicConfig 的格式化前缀），INFO 级日志整体不输出：宿主上
+# pytest 的捕获 handler 未挂到 root、模块 import 期的 basicConfig 也未生效（root
+# 已有 handler 时它是 no-op；随后该 handler 又被移走）。为不把单测绑死在 pytest
+# 版本/宿主 logging 配置上，本模块用同名 fixture 覆盖内置 caplog：handler 直接挂
+# 在 "sil_bridge_agent" logger 本身上，at_level 显式设/还原级别。
+class _RecordsHandler(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.NOTSET)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+class _CaplogCompat:
+    def __init__(self, logger_name="sil_bridge_agent"):
+        self._logger = logging.getLogger(logger_name)
+        self._handler = _RecordsHandler()
+        self._old_level = self._logger.level
+        self._old_propagate = self._logger.propagate
+        self._logger.setLevel(logging.INFO)
+        self._logger.addHandler(self._handler)
+
+    @property
+    def records(self):
+        return self._handler.records
+
+    def clear(self):
+        self._handler.records.clear()
+
+    @contextlib.contextmanager
+    def at_level(self, level, logger=None):
+        target = logging.getLogger(logger) if logger else self._logger
+        old = target.level
+        target.setLevel(level)
+        try:
+            yield
+        finally:
+            target.setLevel(old)
+
+    def close(self):
+        self._logger.removeHandler(self._handler)
+        self._logger.setLevel(self._old_level)
+        self._logger.propagate = self._old_propagate
+
+
+@pytest.fixture
+def caplog():
+    cap = _CaplogCompat()
+    yield cap
+    cap.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2264,6 +2323,47 @@ def test_decode_failure_counted_in_quality_drop() -> None:
     snap = agent.session.quality_snapshot()
     assert snap["recv"]["lidar"]["recv"] == 1
     assert snap["recv"]["lidar"]["drop"] == 1
+
+
+# ---------------------------------------------------------------------------
+# V0.5.1 L4：时钟纪律启动自检（sim 档绕过 launch 时 WARN）
+# ---------------------------------------------------------------------------
+def test_clock_discipline_warns_when_sim_yaml_bypasses_launch(caplog, monkeypatch):
+    """直接改 YAML 为 sil_clock_source=sim 且未经 launch 注入 → 启动自检打 WARNING。"""
+    monkeypatch.delenv("HUNTER_SIL_CLOCK_SOURCE", raising=False)
+    agent = _agent(sil_clock_source="sim")
+    caplog.clear()
+    agent._check_clock_discipline()
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("时钟自检" in m for m in warns)
+    assert any("use_sim_time" in m and "hunter_sil.launch.py" in m for m in warns)
+
+
+def test_clock_discipline_silent_when_launch_injected(caplog, monkeypatch):
+    """hunter_sil.launch.py sil_clock_source:=sim 注入 env → 正常路径不告警。"""
+    monkeypatch.setenv("HUNTER_SIL_CLOCK_SOURCE", "sim")
+    agent = _agent(sil_clock_source="sim")
+    caplog.clear()
+    agent._check_clock_discipline()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_clock_discipline_silent_when_use_sim_time_enabled(caplog, monkeypatch):
+    """use_sim_time=true 已开 → 上下游同源，不告警。"""
+    monkeypatch.delenv("HUNTER_SIL_CLOCK_SOURCE", raising=False)
+    agent = _agent(sil_clock_source="sim", use_sim_time=True)
+    caplog.clear()
+    agent._check_clock_discipline()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_clock_discipline_wall_never_warns(caplog, monkeypatch):
+    """默认 wall 档不触发 sim 时钟纪律告警。"""
+    monkeypatch.delenv("HUNTER_SIL_CLOCK_SOURCE", raising=False)
+    agent = _agent()
+    caplog.clear()
+    agent._check_clock_discipline()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 def main() -> int:

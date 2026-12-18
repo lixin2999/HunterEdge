@@ -2098,11 +2098,34 @@ class SilBridgeAgent:
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
+    def _check_clock_discipline(self) -> None:
+        """启动自检（V0.5.1 L4）：sim 时钟档但未由 launch 注入且 use_sim_time 未开 → WARN。
+
+        正常路径 ``hunter_sil.launch.py sil_clock_source:=sim`` 会把整栈注入
+        ``use_sim_time:=true`` 并经环境变量 ``HUNTER_SIL_CLOCK_SOURCE=sim`` 通知本节点，
+        不告警；仅在「直接改 YAML 为 ``sil_clock_source: sim``」或绕过 launch 单独起桥接时
+        触发——此时下游各节点仍是墙钟（use_sim_time=false），本端按 sim_ts 打 stamp
+        会被 TF/融合判为远古时间全量丢弃（2026-12-16 V0.4.0 现场教训）。
+        """
+        if self.clock_source != "sim":
+            return
+        if bool(self.config.get("use_sim_time", False)):
+            return
+        env_clock = os.environ.get("HUNTER_SIL_CLOCK_SOURCE", "").strip().lower()
+        if env_clock == "sim":
+            return
+        logger.warning(
+            "时钟自检：sil_clock_source=sim 但 use_sim_time=false 且非 hunter_sil.launch.py 注入"
+            "（HUNTER_SIL_CLOCK_SOURCE!=sim）——若下游节点仍为墙钟，消息将被 TF/融合判为"
+            "远古时间丢弃；请改用 `ros2 launch hunter_bringup hunter_sil.launch.py "
+            "sil_clock_source:=sim` 统一注入 use_sim_time:=true，或整条链路一致切换")
+
     def run(self) -> None:
         """启动主循环（阻塞；SIGINT 走 finally 收拾干净，与 remote_agent 同口径）。"""
         self.resolve_vehicle_id()
         if not self.init_ros():
             raise SystemExit(1)
+        self._check_clock_discipline()
         if not self.init_kafka():
             self.shutdown()
             raise SystemExit(1)
