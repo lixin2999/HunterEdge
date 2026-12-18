@@ -79,6 +79,13 @@
 #   die 与 Ctrl-C（INT/TERM trap → exit 130 → EXIT trap）会遗留 /tmp/hunter_sil_*；`cleanup`
 #   开头统一兜底删除。② 启动时若有人绕过 launch 直接改 sil_bridge_params.yaml 为
 #   `sil_clock_source: sim`，下游仍是墙钟 → sil_bridge_agent 启动自检打 WARN（V0.5.1）。
+#   V0.5.3 修三处判读失准（2026-12-18 真 SIL 现场）：① 主循环旧轮警示只在待命态（首次会话
+#   前）报一次，不再在 ② 会话已建立/⑦ 之后把启动期「SIL 旧轮警示」拖出来喊「继续待命」；
+#   ② 30s 心跳按会话态分支：运行态打「⏳ SIL 运行中：已接入 sim_id=…」并只回贴当轮锚点
+#   之后的 `SIL 链路：sim_id=` 行，待命态只回贴当轮锚点/近期窗口的 `SIL 待命：|SIL 链路：无会话`
+#   行（旧版一律打「待命」且 tail -n 300 会贴到旧轮「无会话 巡检 #N」乱序旧行）；③ ⑦ 深度
+#   <1Hz 不再一律判稀疏：只有明细带 ⚠（超看门狗/本窗口无帧）或整场未收到帧才告警并阻断绿灯，
+#   收=发、无 ⚠ 的低频档只做温和提示（V0.5.2 自适应阈值后 depth 0.5Hz 明细已无 ⚠）。
 #
 # 环境变量（缺省值可由 /etc/hunter/agent_env.sh 覆盖）
 # ---------------------------------------------------------------
@@ -636,7 +643,7 @@ DETAIL_PREFIX="SIL 数据｜"
 gate7_data_check() {
   local tag="${1:-未定时刻}"
   local tmp n_rows n_zero_pub n_unrecv n_sub0 n_down0 depth_line
-  local n_warn depth_hz depth_sparse
+  local n_warn depth_hz depth_low depth_sparse
   tmp="${TMPDIR:-/tmp}/hunter_sil_detail.$$"
   # awk 取**最后一组完整**明细行：进程还在写时最后一组可能只有窗口头几行（< 3 行），
   # 此时回落到上一组完整块，避免 ⑦ 只吐半截看不出结论。
@@ -669,13 +676,19 @@ gate7_data_check() {
   n_warn="$(grep -c '⚠' "$tmp" 2>/dev/null || true)"
   depth_line="$(grep ' 深度图 ' "$tmp" 2>/dev/null | tail -n 1)"
   depth_hz="$(printf '%s\n' "$depth_line" | sed -n 's/.*收=[0-9]*(\([0-9.][0-9.]*\)Hz).*/\1/p')"
+  depth_low=""
   depth_sparse=""
   if [ -n "${depth_hz:-}" ] && awk -v h="$depth_hz" 'BEGIN{ exit !(h < 1.0) }'; then
-    depth_sparse=1
+    depth_low=1
   fi
   : "${n_rows:=0}" "${n_zero_pub:=0}" "${n_unrecv:=0}" "${n_sub0:=0}" "${n_down0:=0}" "${n_warn:=0}"
   : "${depth_hz:=}"
   rm -f "$tmp" 2>/dev/null || true
+  # V0.5.3：深度 <1Hz 不再一律判稀疏。只有明细带 ⚠（超看门狗/本窗口无帧）或「整场未收到帧」
+  #   才算真异常（depth_sparse=1 阻断绿灯）；收=发、无 ⚠ 的低频档只提示不阻断。
+  if [ -n "${depth_low:-}" ] && { [ "$n_warn" -gt 0 ] || [ "$n_unrecv" -gt 0 ]; }; then
+    depth_sparse=1
+  fi
 
   if [ "$n_unrecv" -gt 0 ]; then
     warn "   × ${n_unrecv} 条流「整场未收到帧」⇒ 仿真端没发（或本轮已停写），不是车端问题"
@@ -704,9 +717,12 @@ gate7_data_check() {
     warn "     取证：grep 'SIL 数据｜' $LOG_FILE | tail -20"
   fi
   if [ -n "${depth_sparse:-}" ]; then
-    warn "   △ 深度图实测仅 ${depth_hz}Hz（< 1Hz，稀疏）：vision_perception 基本拿不到深度"
+    warn "   △ 深度图实测仅 ${depth_hz}Hz（< 1Hz，且明细有 ⚠ 或整场未收到帧）：vision_perception 基本拿不到深度"
     warn "     先查仿真端：EDGE_LINK_DEPTH_FPS（0.1≈关闭，先提到 1 再看面板流表实际 Hz / 限流丢弃）、"
     warn "     录制体积与 rosbag 切片上传时段；改 .env 后必须重启 huntersim up。"
+  elif [ -n "${depth_low:-}" ]; then
+    log "   · 深度图实测 ${depth_hz}Hz（低频档正常：收发一致、明细无 ⚠/无未收到帧，不再视为稀疏异常）"
+    log "     如需更高深度频率：调仿真端 EDGE_LINK_DEPTH_FPS，改 .env 后重启 huntersim up。"
   fi
   if [ "$n_zero_pub" -eq 0 ] && [ "$n_unrecv" -eq 0 ] \
      && [ "$n_sub0" -eq 0 ] && [ "$n_down0" -eq 0 ] \
@@ -1033,21 +1049,44 @@ while kill -0 "$LAUNCH_PID" 2>/dev/null; do
     if [ -n "${anchor_ln:-}" ] && [ "$anchor_ln" -gt "$last_arm_ln" ]; then
       sim_line="$(sed -n "${anchor_ln}p" "$LOG_FILE")"
       last_arm_ln="$anchor_ln"
+      old_round_warned=0
       log "② 会话已建立：${sim_line#*SIL 会话开始：}"
       arm_and_verify "$sim_line"
       last_beat_ts="$(date +%s)"
       continue
     fi
-    if [ "$old_round_warned" -eq 0 ] && grep -q "SIL 旧轮警示" "$LOG_FILE" 2>/dev/null; then
+    # V0.5.3：当前会话态由日志里最后一条「会话开始/会话结束」判定；旧轮警示只在待命态（首次
+    #   会话前）报一次，避免 ②/⑦ 之后仍把启动期「SIL 旧轮警示」拖出来误喊「继续待命」。
+    session_marker="$(grep -E 'SIL 会话开始：sim_id=|SIL 会话结束：sim_id=' "$LOG_FILE" 2>/dev/null | tail -n 1 || true)"
+    active_sim=""
+    case "$session_marker" in
+      *"SIL 会话开始：sim_id="*)
+        active_sim="$(printf '%s' "$session_marker" | sed -n 's/.*sim_id=\([^[:space:]]*\).*/\1/p')"
+        ;;
+    esac
+    if [ "$old_round_warned" -eq 0 ] && [ -z "$active_sim" ] && [ "$last_arm_ln" -eq 0 ] \
+       && grep -q "SIL 旧轮警示" "$LOG_FILE" 2>/dev/null; then
       old_round_warned=1
       warn "桥接先绑到了旧轮（见日志「SIL 旧轮警示」）：巡检会自行收敛到当轮，继续待命"
     fi
     now_ts="$(date +%s)"
     if [ "$((now_ts - last_beat_ts))" -ge 30 ]; then
       last_beat_ts="$now_ts"
-      log "⏳ SIL 待命：栈已就绪（launch pid=$LAUNCH_PID），随时接收仿真端下发的新场景，不设超时等待"
-      beat_line="$(tail -n 300 "$LOG_FILE" 2>/dev/null | grep -E 'SIL 待命：|SIL 链路：无会话' | tail -n 1 || true)"
-      [ -n "$beat_line" ] && log "   $beat_line"
+      if [ -n "$active_sim" ]; then
+        # V0.5.3：运行态心跳（不再误打「待命」），只回贴当轮锚点之后的链路行。
+        log "⏳ SIL 运行中：已接入 sim_id=${active_sim}（launch pid=$LAUNCH_PID），等待本轮结束或仿真端下发新场景"
+        beat_from="$last_arm_ln"
+        [ "$beat_from" -le 0 ] && beat_from=1
+        beat_line="$(tail -n +"$beat_from" "$LOG_FILE" 2>/dev/null | grep -E 'SIL 链路：sim_id=' | tail -n 1 || true)"
+        [ -n "$beat_line" ] && log "   $beat_line"
+      else
+        log "⏳ SIL 待命：栈已就绪（launch pid=$LAUNCH_PID），随时接收仿真端下发的新场景，不设超时等待"
+        # V0.5.3：待命态只回贴当轮锚点（或近期）窗口的桥接行，避免贴出旧轮「无会话 巡检 #N」旧行。
+        beat_from="$last_arm_ln"
+        [ "$beat_from" -le 0 ] && beat_from=1
+        beat_line="$(tail -n +"$beat_from" "$LOG_FILE" 2>/dev/null | grep -E 'SIL 待命：|SIL 链路：无会话' | tail -n 1 || true)"
+        [ -n "$beat_line" ] && log "   $beat_line"
+      fi
     fi
     sleep 1
   done

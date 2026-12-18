@@ -8275,6 +8275,50 @@ sudo systemctl start hunter-edge
 - `User_Manual.md`：版本头；§6.2 排障表新增【V0.5.2】行；§11.7 第 5 条补 V0.5.2 说明。
 - `Deployment_Guide.md`：版本头/关联文档（V2.67、V0.0.1~V0.5.2）/V2.67 变化块；§9.4 补 V0.5.2 判读块；§9.7 排障表新增【V0.5.2】行。
 
+---
+
+## V0.5.3（Date：2026-12-18）
+
+**现场真 SIL 脚本判读三处修复（`hunter_sil_up.sh`）**——配套 HunterCore V1.30.3 / HunterSim V3.12.3。本版为**修复/完善（修订号递增）**：**仅改 `hunter_sil_up.sh`**，不触及桥接代码、不新增/修改 ROS 话题/消息/服务/YAML 键。
+
+### 一、变更
+
+1. **旧轮警示只在待命态报一次（`hunter_sil_up.sh` 主循环）**：
+   - 2026-12-18 现场：②「会话已建立」与 ⑦ 之后仍出现「桥接先绑到了旧轮（见日志「SIL 旧轮警示」）：巡检会自行收敛到当轮，继续待命」——该 `SIL 旧轮警示` 是桥接**启动期**（首次会话存活 <3s）写入日志的历史行，与当前已接入会话无关。
+   - 修复：主循环按日志最后一条 `SIL 会话开始：sim_id=|SIL 会话结束：sim_id=` 标记判定会话态（`active_sim`）；旧轮警示仅当 `active_sim` 为空且 `last_arm_ln -eq 0`（首次会话前待命态）时检查并只报一次；当轮锚点命中时 `old_round_warned=0` 重置。
+2. **30s 心跳按会话态分支 + 日志切片（`hunter_sil_up.sh` 主循环）**：
+   - 2026-12-18 现场：③~⑦ 跑完后运行期每 30s 仍打「⏳ SIL 待命：栈已就绪…」并 `tail -n 300` 贴出旧轮 `SIL 链路：无会话（…巡检 #19…）` 等乱序旧行。
+   - 修复：`active_sim` 非空时打 `⏳ SIL 运行中：已接入 sim_id=…（launch pid=…），等待本轮结束或仿真端下发新场景`，并只回贴 `tail -n +last_arm_ln` 切片内最新一条 `SIL 链路：sim_id=`；待命态打 `⏳ SIL 待命：…` 并只回贴当轮锚点/近期窗口（`beat_from = max(last_arm_ln, 1)`）内最新一条 `SIL 待命：|SIL 链路：无会话`。
+3. **⑦ 深度 <1Hz 不再一律判稀疏（`hunter_sil_up.sh` `gate7_data_check`）**：
+   - 2026-12-18 现场：V0.5.2 自适应阈值后 `SIL 数据｜ 深度图 收=5(0.5Hz) 发=6(0.6Hz) 丢=0 间隔≤1808ms` 明细已无 ⚠，脚本仍因 `< 1Hz` 打「△ 深度图实测仅 0.5Hz（< 1Hz，稀疏）」并阻断 `✓`。
+   - 修复：拆分为 `depth_low`（`depth_hz < 1.0`）与 `depth_sparse`（`depth_low` **且**（`n_warn > 0` 或 `n_unrecv > 0`，即明细带 ⚠ 或整场未收到帧））；只有 `depth_sparse` 才打 △ 告警并阻断绿灯，`depth_low` 无真异常时只做温和提示（`· 深度图实测 0.5Hz（低频档正常：收发一致、明细无 ⚠/无未收到帧，不再视为稀疏异常）` + 如何调 `EDGE_LINK_DEPTH_FPS`）；绿灯条件保持 `n_warn==0 && 空 depth_sparse`。
+
+### 二、验证
+
+- 脚本静态校验（Python）：行尾 **LF（CRLF=0）**、关键字平衡（`if/for/case/brace` 除 awk 单引号块外均平衡）。
+- 桥接单测计数不变（V0.5.3 未改 Python）：`sil_bridge_agent` **229 passed**、`vil_guard_agent` 43 passed、`vehicle_ingest` 1 passed、`hunter_bringup` 4 passed。
+- 平台侧配套：HunterCore `verify_data_layer.py` 37 项通过；HunterSim `pytest tests -q`（V3.12.3）见该仓 release.md。
+
+### 三、未闭环（如实标注）
+
+- 本机 Windows 无 bash/ROS2（WSL 未安装）：`bash -n src/hunter_bringup/scripts/hunter_sil_up.sh` **未跑**、车端 `colcon build` **未重编**、**V0.5.3 未实机验证**（需 Jetson 现场补验：② 会话建立后不再误报「桥接先绑到旧轮/继续待命」、运行期心跳显示 `⏳ SIL 运行中` 且不贴旧行、深度低频档只提示不阻断 `✓`）。
+
+### 四、部署
+
+仅改 shell 脚本，无需重编任何包：同步 `src/hunter_bringup/scripts/hunter_sil_up.sh` 后先 `bash -n` 校验，再 `bash src/hunter_bringup/scripts/hunter_sil_up.sh` 重启即生效；配套 HunterSim V3.12.3 一起上线才形成现场判读闭环。
+
+### 五、兼容性
+
+- 不改 ROS 话题/消息/服务、不改 Kafka 契约、不改 YAML 键、不改桥接代码；`hunter_sil_up.sh` 参数与环境变量完全兼容 V0.5.2。
+- 回滚：回退 `hunter_sil_up.sh` 即可，无状态迁移。
+
+### 六、文档同步
+
+- `README.md`：版本头（V2.68/V0.5.3 + 上一版 V2.67）；§15.7 ⑦ 深度稀疏要点修正为 V0.5.3 语义；§15.9 单测行/块补 V0.5.3 判读（229 passed 计数不变）；§15.11 编排脚本表补 V0.5.3 心跳分支与旧轮警示说明。
+- `User_Manual.md`：版本头（V2.68/V0.5.3）；§6.2 排障表新增【V0.5.3】行。
+- `Deployment_Guide.md`：版本头/关联文档（V2.68、V0.0.1~V0.5.3）。
+- `sil_bridge_params.yaml`：头注版本联动（V0.5.3 / HunterSim V3.12.3，注明桥接未改）。
+
 
 
 
