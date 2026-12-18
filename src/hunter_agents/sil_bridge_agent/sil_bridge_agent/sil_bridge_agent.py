@@ -1207,18 +1207,31 @@ class SilBridgeAgent:
     #: 每流允许的最大到达间隔 = 标称周期的倍数（配合 stream *_fps 配置）
     STREAM_AGE_PERIOD_FACTOR = 3.0
 
-    def _stream_age_limit_ms(self, stream: str, watchdog_ms: float) -> float:
-        """每流「距上次到达」多久算超阈（V0.3.7）。
+    def _stream_age_limit_ms(
+        self, stream: str, watchdog_ms: float, observed_hz: float = 0.0
+    ) -> float:
+        """每流「距上次到达」多久算超阈（V0.3.7；V0.5.2 实测频率自适应）。
 
         原用会话 ``watchdog_ms``（500ms，为 /chassis/state、/Odometry 这类 20Hz 状态流的
         停车安全语义设计）去判**所有**流：图像/深度流在仿真端被降载到 0.1~2Hz，天然
         > 500ms ⇒ 每个 10s 窗口必挂「⚠ 距上次到达超看门狗」，纯噪声把真断流淹没。
         改为每流 3×标称周期、1s 兜底下限：正常抖动不报，真停摆才报。
+
+        V0.5.2：``{stream}_fps`` 只是车端 ROS 发布限频上限，不代表仿真端实际上行频率
+        （现场建图轮 depth 上行 1Hz、配置仍 10Hz ⇒ 阈值 1s 对正常 1s 间隔误报）。
+        传入窗口实测 ``observed_hz``（调用方仅在窗口收到≥2 帧时传）时取
+        ``min(标称, 实测)`` 作有效频率，阈值随实际上行节奏放大。
         """
         try:
             fps = float(self.config.get("%s_fps" % stream, 0.0) or 0.0)
         except (TypeError, ValueError):
             fps = 0.0
+        try:
+            observed = float(observed_hz or 0.0)
+        except (TypeError, ValueError):
+            observed = 0.0
+        if observed > 0.0:
+            fps = min(fps, observed) if fps > 0.0 else observed
         if fps <= 0.0:
             return float(watchdog_ms)
         return max(self.STREAM_AGE_FLOOR_MS,
@@ -1270,8 +1283,10 @@ class SilBridgeAgent:
             if row["recv"] > 0 and row["pub"] == 0:
                 marks.append("到达但零发布←车端解码/尺寸失败")
             age_ms = row["age_ms"]
+            # V0.5.2：按窗口实测到达频率自适应阈值（样本 ≥ 2 帧才采信，防稀疏误放大）
+            observed_hz = row["hz_in"] if int(row["recv"]) >= 2 else 0.0
             if age_ms is not None and age_ms > self._stream_age_limit_ms(
-                    row["stream"], stats["watchdog_ms"]):
+                    row["stream"], stats["watchdog_ms"], observed_hz):
                 marks.append("距上次到达超看门狗")
             logger.info(
                 "%s %s 收=%d(%.1fHz) 发=%d(%.1fHz) 丢=%d 间隔≤%.0fms 距上次=%s 累计 %d/%d/%d%s",

@@ -116,6 +116,26 @@ def test_note_sensor_refreshes_clock_cache() -> None:
     assert s.sim_ts == 1.05 and s.step_id == 21
 
 
+def test_note_sensor_keeps_clock_and_step_monotonic() -> None:
+    """V0.5.2：多流乱序到达时旧帧不得把缓存 sim_ts/step_id 回退。"""
+    s = SessionState()
+    s.handle_session(_session("boot", sim_ts=1.0, step_id=20), now=100.0)
+    s.note_sensor("ego_state", now=100.1, sim_ts=1.5, step_id=30)
+    s.note_sensor("lidar", now=100.2, sim_ts=1.2, step_id=24)  # 迟到旧帧
+    assert s.sim_ts == 1.5 and s.step_id == 30
+    frame = s.pop_control(1.0, 0.0, now=100.3)
+    assert frame is not None and frame["sim_ts"] == 1.5 and frame["step_id"] == 30
+
+
+def test_repeat_boot_does_not_regress_clock() -> None:
+    """V0.5.2：重发 boot 携带较旧时钟/步序时不得回退已见最大值。"""
+    s = SessionState()
+    s.handle_session(_session("boot", sim_ts=5.0, step_id=100), now=100.0)
+    s.note_sensor("ego_state", now=100.1, sim_ts=5.5, step_id=110)
+    s.handle_session(_session("boot", sim_ts=5.2, step_id=104), now=100.2)
+    assert s.sim_ts == 5.5 and s.step_id == 110
+
+
 def test_pop_control_passes_through_clock() -> None:
     s = SessionState()
     s.handle_session(_session("boot", sim_ts=2.0, step_id=40), now=100.0)

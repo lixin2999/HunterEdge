@@ -315,10 +315,13 @@ class SessionState:
                 boot_sim_ts = envelope_sim_ts(meta)
                 if boot_sim_ts is not None:
                     self._track_sim_clock_locked(boot_sim_ts, now)
-                    self._last_sim_ts = boot_sim_ts
+                    # V0.5.2：单调取大（重发 boot 不回退已见时钟/步序）
+                    if self._last_sim_ts is None or boot_sim_ts > self._last_sim_ts:
+                        self._last_sim_ts = boot_sim_ts
                 boot_step_id = envelope_step_id(meta)
                 if boot_step_id is not None:
-                    self._last_step_id = boot_step_id
+                    if self._last_step_id is None or boot_step_id > self._last_step_id:
+                        self._last_step_id = boot_step_id
                 self._boot_ts = now
                 self._stop_ts = None
                 # boot 即视为链路新鲜：仿真端随后立刻馈送传感器，
@@ -400,9 +403,13 @@ class SessionState:
                 self._track_stream_seq_locked(stream, int(seq))
             if sim_ts is not None:
                 self._track_sim_clock_locked(float(sim_ts), now)
-                self._last_sim_ts = float(sim_ts)
+                # V0.5.2：多流并发乱序到达时旧帧不得把时钟/步序回退（否则控制回传
+                # 透传的 sim_ts/step_id 会倒退，仿真端帧屏障/时钟监测误判滞后）
+                if self._last_sim_ts is None or float(sim_ts) > self._last_sim_ts:
+                    self._last_sim_ts = float(sim_ts)
             if step_id is not None:
-                self._last_step_id = int(step_id)
+                if self._last_step_id is None or int(step_id) > self._last_step_id:
+                    self._last_step_id = int(step_id)
             if self._stale:
                 self._stale = False
 

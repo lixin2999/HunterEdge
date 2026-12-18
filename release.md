@@ -8227,6 +8227,55 @@ sudo systemctl start hunter-edge
 - `User_Manual.md`：版本头；§6.2 排障表新增【V0.5.1】行；§11.7 第 5 条补 V0.5.1 启动自检 WARN 读法。
 - `Deployment_Guide.md`：版本头/关联文档（V2.66、V0.0.1~V0.5.1）/V2.66 变化块；§9.3 参数表下补 V0.5.1 质量节流注记；§9.4 补 V0.5.1 判读块；§9.7 排障表新增【V0.5.1】行。
 
+---
+
+## V0.5.2（Date：2026-12-18）
+
+**现场真 SIL 三端闭环整改（车端时钟/步序单调取大 + 流到达阈值按实测频率自适应）**——配套 HunterCore V1.30.2 / HunterSim V3.12.2。本版为**修复/完善（修订号递增）**：不新增 ROS 话题/消息、不新增 YAML 键，默认行为与 V0.5.1 一致。
+
+### 一、变更
+
+1. **时钟/步序单调取大（`sil_bridge_agent/session.py`）**：
+   - boot 帧处理：`_last_sim_ts` / `_last_step_id` 由直接赋值改为**单调取大**（`None` 或新值更大时才更新）——重发 boot 不回退已见时钟/步序。
+   - `note_sensor()`：同样改为单调取大——多流并发乱序到达时，旧帧（`meta.sim_ts`/`meta.step_id` 较小）不得把会话缓存回退；否则控制回传帧透传的 `sim_ts`/`step_id` 会倒退，仿真端帧屏障（HunterSim V3.12.2 非阻塞 + 默认 10 步容忍窗口）与时钟监测误判车端滞后。
+2. **流到达阈值按实测频率自适应（`sil_bridge_agent/sil_bridge_agent.py`）**：
+   - `_stream_age_limit_ms(stream, watchdog_ms, observed_hz=0.0)` 新增可选参数 `observed_hz`：传入正值时取 `min(标称 fps, 实测 hz)` 作有效频率（标称 `<=0` 则用实测），阈值随仿真端实际上行节奏放大；不传时行为与 V0.5.1 完全一致。
+   - `_log_sil_detail()` 调用处仅在窗口 `recv >= 2` 时采信实测 `hz_in`（防单帧/稀疏样本误放大阈值）；`SIL 数据｜` 明细「距上次到达超看门狗」不再对深度等低频流每窗误报 ⚠。
+   - **`watchdog_ms` 保持 500ms 不变**（与 `safety_guard` `scan_timeout`/`cmd_timeout` 停车安全语义同口径）；`sil_bridge_params.yaml` 仅注释更新（说明与仿真端帧屏障容忍窗口配合、明细阈值已自适应），键集不变。
+3. **测试**：
+   - `test/test_clock_contract.py` 新增 2 项：boot 重发不回退 `_last_sim_ts`/`_last_step_id`、`note_sensor()` 乱序旧帧不回退。
+   - `test/test_sil_bridge_node.py` 新增 2 项：`_stream_age_limit_ms` 传入 `observed_hz` 取 `min(标称, 实测)`（不传保持旧值、`observed_hz<=0` 忽略）、`_log_sil_detail` 仅在 `recv>=2` 采信实测频率。
+
+### 二、验证
+
+- `pytest -q test`（`src/hunter_agents/sil_bridge_agent`）→ **229 passed**（V0.5.1 基线 225 + 4 新增）。
+- `vil_guard_agent` 43 passed、`vehicle_ingest` 1 passed、`hunter_bringup` 4 passed（`test_hunter_sil_round_wait.py`）不变。
+- 平台侧配套：HunterCore `verify_data_layer.py` 37 项通过；HunterSim `pytest tests -q` **2067 passed**（V3.12.2）。
+
+### 三、未闭环（如实标注）
+
+- 本机 Windows 无 bash/ROS2：`bash -n src/hunter_bringup/scripts/hunter_sil_up.sh` **未跑**、车端 `colcon build` **未重编**、**V0.5.2 未实机验证**（需 Jetson 现场补验：控制回传帧 `sim_ts/step_id` 单调不回退、`SIL 数据｜` 明细低频流无 ⚠ 误报）。
+- 车端未改 `watchdog_ms`（仍 500ms）：仿真端帧屏障容忍窗口（默认 10 步/200ms）是 V3.12.2 侧配套，两端需同时升级才形成闭环。
+
+### 四、部署
+
+纯 Python 改动，无需重编 C++：`colcon build --symlink-install --packages-select sil_bridge_agent`，停旧进程后重启 SIL 栈即生效；上车前先 `bash -n src/hunter_bringup/scripts/hunter_sil_up.sh`。
+
+### 五、兼容性
+
+- 不新增/修改任何 ROS 话题、消息、服务或 YAML 键；`_stream_age_limit_ms` 新增参数带默认值，旧调用不受影响。
+- 控制帧键集不变（`sim_ts`/`step_id` 语义由「最近收到的帧值」收紧为「已见最大值」，单调性增强）；`quality` 仍按 V0.5.1 约定 1Hz 节流携带。
+- 回滚：回退代码重编重启即可，无需改配置；与 HunterSim 3.12.2 配套时若仅回滚车端，仿真端帧屏障容忍窗口对 `sim_ts` 倒退的容忍度略降但不致命（V3.12.2 已不再阻塞 tick）。
+
+### 六、文档同步
+
+三册版本头升 **V2.67**（基线 V0.5.2）：
+
+- `README.md`：版本头（V2.67/V0.5.2 + 上一版 V2.66）；§15.2 单测计数改 229 项（V0.5.2）；§15.7 补 V0.5.2 缓存单调取大说明；§15.8 参数表 `watchdog_ms` 行补 V0.5.2 不变与明细阈值自适应说明；§15.9 单测 225→229 并补 V0.5.2 判读块。
+- `User_Manual.md`：版本头；§6.2 排障表新增【V0.5.2】行；§11.7 第 5 条补 V0.5.2 说明。
+- `Deployment_Guide.md`：版本头/关联文档（V2.67、V0.0.1~V0.5.2）/V2.67 变化块；§9.4 补 V0.5.2 判读块；§9.7 排障表新增【V0.5.2】行。
+
+
 
 
 

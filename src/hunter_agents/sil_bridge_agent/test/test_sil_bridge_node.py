@@ -1040,6 +1040,31 @@ def test_stream_age_limit_is_per_stream() -> None:
     assert agent._stream_age_limit_ms("depth", 500.0) == 500.0
 
 
+def test_stream_age_limit_adapts_to_observed_rate() -> None:
+    """V0.5.2：配置 fps 是上限；实测到达频率更低时阈值按实测放大。"""
+    agent = _agent(lidar_fps=10.0, rgb_fps=10.0, depth_fps=10.0, imu_fps=50.0)
+    assert agent._stream_age_limit_ms("depth", 500.0, observed_hz=1.0) == 3000.0
+    # 实测高于标称时仍按标称（不得放宽原来的 3×标称周期）
+    assert agent._stream_age_limit_ms("depth", 500.0, observed_hz=20.0) == 1000.0
+    # 未传 / 0 保持原口径
+    assert agent._stream_age_limit_ms("depth", 500.0) == 1000.0
+
+
+def test_sil_detail_depth_1hz_not_marked_with_default_fps(caplog) -> None:
+    """V0.5.2：depth 配置 10Hz 但实际 1Hz 到达时，2s 帧龄不再误挂超看门狗。"""
+    now = time.time()
+    agent = _agent(depth_fps=10.0)
+    _boot(agent)
+    for i in range(10):
+        agent.telemetry.note_recv("depth", now - 11.0 + i)  # 10s 窗口 10 帧 → 1Hz
+    agent.telemetry.note_pub("depth")
+    agent.telemetry._win_start = now - 10.0
+    with caplog.at_level(logging.INFO, logger="sil_bridge_agent"):
+        agent._log_sil_detail(now)
+    rows = [r.getMessage() for r in caplog.records if " 深度图 " in r.getMessage()]
+    assert len(rows) == 1 and "距上次到达超看门狗" not in rows[0]
+
+
 def test_sil_detail_marks_age_only_beyond_stream_limit(caplog) -> None:
     """V0.3.7：depth 400ms 不再被 500ms 看门狗误标；超过每流阈值才挂 ⚠。"""
     now = time.time()
