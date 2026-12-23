@@ -90,6 +90,12 @@ from .session import (
     StreamRateLimiter,
     StreamTelemetry,
 )
+from .sil_waypoints import (
+    boot_ego_ros_xy,
+    parse_boot_waypoints,
+    render_waypoint_yaml,
+    validate_boot_waypoints,
+)
 
 try:
     import rclpy
@@ -1451,6 +1457,70 @@ class SilBridgeAgent:
     # ------------------------------------------------------------------
     # 帧处理
     # ------------------------------------------------------------------
+    def _apply_boot_waypoints(self, envelope: Dict[str, Any], map_id: str) -> bool:
+        """V0.5.4：优先装载 boot 帧下发的航点（仿真端沿 ego 出生车道链生成）。
+
+        旧版只按 map_id 拷贝静态 ``sil_waypoints_<map>.yaml``，而静态航点取自
+        地图 spawn 列表前若干点，与仿真端按 scene_key 散列选出的实际出生位姿
+        无关——车端 mapping cruise（纯方位角 P 控制无避障）从出生点斜插首个
+        静态航点会冲出路外卡死（实测 22.5m 后草地/路缘物理卡滞、全程不动）。
+
+        Args:
+            envelope: 会话 boot 信封。
+            map_id: 会话 map_id（渲染注释/YAML 头用）。
+
+        Returns:
+            True 表示已用 boot 航点写入活动文件；False 时调用方回退静态航点。
+        """
+        target = str(self.config.get("waypoints_active_file") or "")
+        if not target:
+            return False
+        meta = envelope_meta(envelope)
+        waypoints = parse_boot_waypoints(meta)
+        if not waypoints:
+            logger.info(
+                "boot 帧未携带 waypoints（旧版仿真端），回退静态航点文件装载")
+            return False
+        ok, reason = validate_boot_waypoints(waypoints, boot_ego_ros_xy(meta))
+        if not ok:
+            logger.warning(
+                "boot 航点校验未通过（回退静态航点文件）：%s", reason)
+            return False
+        text = render_waypoint_yaml(waypoints, map_id or str(meta.get("map_id") or ""))
+        tmp = target + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            # 原子替换：避免 auto_mission 热重载读到半截文件
+            os.replace(tmp, target)
+        except OSError:
+            # 目录不可写但活动文件本身可写时退回原地覆写
+            try:
+                with open(target, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(text)
+            except OSError as exc:
+                hint = ""
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    hint = (
+                        "（属主问题：活动文件通常是 sudo cp 出来的 root 文件，而桥接以"
+                        "普通用户运行。处置：sudo chown $(id -un) %s && sudo chmod 664 %s）"
+                        % (target, target))
+                logger.warning(
+                    "boot 航点写入失败（不影响链路，但巡航仍用旧航点）：%s%s", exc, hint)
+                return False
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+        first = waypoints[0]
+        logger.info(
+            "boot 航点已装载：沿 ego 出生车道 %d 点（CARLA 首点=(%.2f,%.2f,yaw=%.1f°)）"
+            "→ %s（下次 start_mapping_cruise 热重载生效）",
+            len(waypoints), first["x"], first["y"], math.degrees(first["yaw"]), target)
+        return True
+
     def _apply_map_waypoints(self, map_id: str) -> None:
         """boot 时按仿真场景 CARLA 地图装载航点文件（V0.2.0）。
 
@@ -1675,7 +1745,10 @@ class SilBridgeAgent:
                                     stats["run_id"] or "-", stats["calib_version"] or "-",
                                     stats["seed"])
                     self._last_ego = None
-                    self._apply_map_waypoints(stats["map_id"])
+                    # V0.5.4：优先用 boot 帧下发的出生车道链航点（与散列出生点自洽），
+                    # 缺失/校验失败才回退按 map_id 拷贝静态航点文件。
+                    if not self._apply_boot_waypoints(envelope, stats["map_id"]):
+                        self._apply_map_waypoints(stats["map_id"])
                     self._schedule_auto_start(sim_id)
                 if boot_sim_ts is not None:
                     self.sim_clock.note_sim_ts(boot_sim_ts)

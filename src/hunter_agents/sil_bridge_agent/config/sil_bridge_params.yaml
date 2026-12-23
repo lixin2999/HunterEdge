@@ -1,4 +1,4 @@
-# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.5.3 / HunterSim V3.12.3；桥接参数自 V0.5.2 起未变）
+# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.5.4 / HunterSim V3.12.4；桥接参数自 V0.5.2 起未变，V0.5.4 仅新增 sil_waypoints.py 逻辑模块、YAML 键集不变）
 #
 # ⚠ 安全约定：本文件**不写任何凭据**。Broker / SCRAM 口令 / mTLS 证书路径统一来自
 #   /etc/hunter/kafka/kafka.properties（目录 0750 / properties 0640 / 私钥 0600，不入版本库）。

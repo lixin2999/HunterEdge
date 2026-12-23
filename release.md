@@ -8319,6 +8319,63 @@ sudo systemctl start hunter-edge
 - `Deployment_Guide.md`：版本头/关联文档（V2.68、V0.0.1~V0.5.3）。
 - `sil_bridge_params.yaml`：头注版本联动（V0.5.3 / HunterSim V3.12.3，注明桥接未改）。
 
+---
+
+## V0.5.4（Date：2026-12-18）
+
+**真 SIL 车辆一直不动：车端航点不再用「地图 spawn 列表前 8 点」静态文件，改由 boot 帧 `meta.waypoints`（沿 ego 出生车道链）下发并翻系落盘，校验失败回退静态文件**——配套 HunterCore V1.30.4 / HunterSim V3.12.4。本版为**修复（修订号递增）**：新增 `sil_waypoints.py` 逻辑模块；`sil_bridge_agent.py` boot 帧优先装载下发航点；不新增/修改 ROS 话题/消息/服务、不改 Kafka 契约、不改 `sil_bridge_params.yaml` 键集。
+
+### 一、变更
+
+1. **根因（2026-12-18 现场，map=Town06、sim_id=sim-20261218084120-85de585e：场景下发后车辆一直不动、仿真端日志 `ego_physical_stuck_edge` 持续）**：
+   - 仿真端 ego 按 `scene_key` 散列选出生点（如 (503.56, 41.73, yaw≈0)），而车端 mapping cruise 消费的活动航点文件来自静态 `sil_waypoints_<map>.yaml`（取自地图 spawn 列表前 8 点），与出生位姿无关；
+   - `auto_mission` mapping cruise 为纯方位角 P 控制（无避障），从出生点斜插首个静态航点会冲出路外（实测 22.5m 后草地/路缘物理卡滞），`/cmd_vel` 虽有输出但自车速度恒 0。
+2. **新增 `sil_waypoints.py`（不依赖 rclpy，可无 ROS 单测）**：
+   - `parse_boot_waypoints(meta)`：读 boot 帧 `meta.waypoints`（CARLA 系 `{x,y,z,yaw}`，yaw 弧度），缺字段/非有限值条目剔除，超 `WAYPOINT_MAX_COUNT=32` 截断，`z` 缺省 0.0；
+   - `boot_ego_ros_xy(meta)`：从 `meta.initial_pose.pose.{x,y}` 取 ego 出生位置并翻到 ROS 平面坐标（缺省返回 `None`，跳过首点净空校验）；
+   - `validate_boot_waypoints(waypoints, ego_ros_xy)`：相邻间距 ≥ `WAYPOINT_MIN_GAP_M=2.0m`（`auto_mission` 会判 FAULT）、首点距 ego 出生位姿 > `WAYPOINT_FIRST_CLEARANCE_M=0.30m`、点数 ≤32（Y 反射不改变水平距离，间距直接在 CARLA 系判定）；
+   - `render_waypoint_yaml(waypoints, map_id, stamp=None)`：复用 `codec.carla_position_to_ros`/`carla_euler_to_ros` 翻到 ROS 系（`position=(x,-y,z)`、`yaw=-yaw`），以 `_no_neg_zero` 消除 `-0.0000`，渲染为 `auto_mission` 约定 YAML（13 项 `CRUISE_PARAMS` + `waypoints: ["x,y,yaw_rad,label"]`）；
+   - `CRUISE_PARAMS` 为单一事实源（`tools/gen_sil_waypoints.py` 复用，静态生成产物逐字不变）。
+3. **`sil_bridge_agent.py` boot 分支优先下发航点**：
+   - 新增 `_apply_boot_waypoints(envelope, map_id) -> bool`：boot 帧 `meta.waypoints` 非空且校验通过 → `render_waypoint_yaml` 写 `.tmp` 后 `os.replace` 原子替换 `waypoints_active_file`（下次 `start_mapping_cruise` 热重载生效），日志锚点 `boot 航点已装载：沿 ego 出生车道 %d 点（CARLA 首点=(%.2f,%.2f,yaw=%.1f°)）→ <file>（下次 start_mapping_cruise 热重载生效）`；
+   - 回退路径：`meta.waypoints` 缺省（旧版仿真端）打 INFO `boot 帧未携带 waypoints（旧版仿真端），回退静态航点文件装载`；校验失败打 WARN `boot 航点校验未通过（回退静态航点文件）：<原因>`；写入失败（目录只读退回原地覆写，仍失败）打 WARN `boot 航点写入失败（不影响链路，但巡航仍用旧航点）：<exc><属主提示>`（EACCES/EPERM 给 `chown/chmod` 处置提示）；以上三种均返回 False，调用方执行原 `_apply_map_waypoints(map_id)`；
+   - 未配置 `waypoints_active_file` 时直接返回 False，保持旧行为。
+4. **单测（229 → 238 passed）**：
+   - 新增 `test/test_v054_boot_waypoints.py` 7 条：`test_parse_filters_invalid_and_truncates`、`test_validate_rejects_close_neighbors`、`test_validate_rejects_first_point_on_ego`、`test_validate_accepts_lane_chain`、`test_boot_ego_ros_xy_flips_y`、`test_render_yaml_structure_and_ros_flip`、`test_cruise_params_single_source_with_generator`；
+   - `test/test_sil_bridge_node.py` 新增 2 条节点级：`test_boot_waypoints_written_in_ros_frame`（boot 航点翻系落盘 + 日志锚点）、`test_boot_bad_waypoints_falls_back_to_static_map_file`（非法航点回退静态文件）。
+
+### 二、验证
+
+- HunterEdge：`python -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **238 passed**（基线 229 + 9 新增）；`hunter_bringup` 4 passed 不变。
+- HunterSim 配套（V3.12.4）：`pytest tests -q` → **2104 passed**（基线 2091 + 13 新增，含 `meta.waypoints` 生成/下发、场景超时仿真时钟主判据、RTF 降载、SIL autopilot 诊断修正）。
+- HunterCore 配套（V1.30.4）：`scripts/verify_data_layer.py` → **37 项通过，0 失败**（`carla_edge_sensor.schema.json` 新增可选 `meta.waypoints`）。
+- 静态门禁：`ruff check --select E,F,W --line-length 120` 对改动文件通过（0 告警）。
+
+### 三、未闭环（如实标注）
+
+- 本机 Windows 无 ROS2/colcon：`colcon build` 未重编、真 SIL 实机复测待 Jetson 现场执行。
+- 验收锚点（待现场确认）：车端日志出现 `boot 航点已装载：沿 ego 出生车道 N 点（CARLA 首点=…）`；活动航点文件首点与 ego 出生位姿同车道、ROS 系 Y 已取反；30s 内车辆按 `cruise_max_speed=1.2 m/s` 起步、仿真端不再持续 `ego_physical_stuck_edge`。
+
+### 四、部署
+
+- Jetson：同步代码后 `colcon build --symlink-install --packages-select sil_bridge_agent`，随后重跑 `bash src/hunter_bringup/scripts/hunter_sil_up.sh`。
+- 仿真机：配套升级 HunterSim 3.12.4（`uv pip install -e .` + `huntersim down && huntersim up`）；仍跑旧版仿真端时 boot 帧无 `meta.waypoints`，车端回退静态航点文件，车辆不动问题仍在。
+- 平台：重新生成/下发契约 ConfigMap（使 `carla_edge_sensor` schema 含 `meta.waypoints`），不重建镜像、不重放 DDL。
+
+### 五、兼容性
+
+- 不新增 ROS 话题/消息/服务、不改 Kafka 契约、不改 `sil_bridge_params.yaml` 键集；旧版仿真端（boot 帧无 `meta.waypoints`）行为与 V0.5.3 完全一致（回退静态 `sil_waypoints_<map>.yaml`）。
+- 活动航点文件每次 boot 被覆盖为 ROS 系渲染产物（文件头注明 `由 sil_bridge boot 帧下发（V0.5.4，勿手改坐标）`）；手工维护的静态文件（`waypoints_map_dir/sil_waypoints_<map>.yaml`）不被改写。
+- 回滚：回退 V0.5.4 代码重编即恢复静态航点行为；无数据/配置迁移。
+
+### 六、文档同步
+
+- `README.md`：版本头 V2.69/V0.5.4（置顶 V0.5.4 要点，原 V2.68/V0.5.3 保留）；单测行 238 passed；§15 新增 V0.5.4 ⚠ 判读块。
+- `User_Manual.md`：版本头 V2.69/V0.5.4 与 V0.5.4 现场可见变化（日志锚点、回退提示、活动文件覆盖）。
+- `Deployment_Guide.md`：版本头/关联文档（V2.69、release.md V0.0.1~V0.5.4）与 V2.69 相对 V2.68 主要变化。
+- `sil_bridge_params.yaml`：头注版本联动（V0.5.4 / HunterSim V3.12.4，注明仅新增 `sil_waypoints.py`、YAML 键集不变）。
+- HunterCore：`contracts/kafka/schemas/carla_edge_sensor.schema.json`、`contracts/kafka/topics.yaml`、`docs/HUNTER仿真数据接口规范.md`（V1.3）同步 `meta.waypoints`。
+
 
 
 

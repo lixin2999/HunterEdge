@@ -1932,6 +1932,54 @@ def test_boot_waypoints_copy_failure_does_not_break_link() -> None:
 
 
 # ---------------------------------------------------------------------------
+# V0.5.4：boot 帧 waypoints 写入活动航点文件（含校验/回退）
+# ---------------------------------------------------------------------------
+def _boot_with_waypoints(agent, waypoints, *, map_id="Town06", initial_pose=None):
+    meta = {"phase": "boot", "sim_id": SIM, "scene_id": "SCN-2056",
+            "map_id": map_id, "waypoints": waypoints}
+    if initial_pose is not None:
+        meta["initial_pose"] = {"pose": initial_pose}
+    agent.on_message(_env("session", b"", meta), TOPIC)
+
+
+def test_boot_waypoints_written_in_ros_frame() -> None:
+    """boot 帧航点翻系后写入活动文件（CARLA→ROS：y 取反、yaw 取反）。"""
+    with tempfile.TemporaryDirectory() as td:
+        agent, target = _wp_agent(td, map_dir="", active="active.yaml")
+        _boot_with_waypoints(
+            agent,
+            [
+                {"x": 523.56, "y": 41.73, "z": 0.3, "yaw": -0.7854},
+                {"x": 543.56, "y": 41.73, "z": 0.3, "yaw": 0.0},
+            ],
+            initial_pose={"x": 503.56, "y": 41.73, "z": 0.3,
+                          "yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+        )
+        body = _read(target)
+        assert "auto_mission_node:" in body
+        assert "cruise_max_speed: 1.2" in body
+        assert '"523.56,-41.73,0.7854,检查点1"' in body
+        assert '"543.56,-41.73,0.0000,检查点2"' in body
+
+
+def test_boot_bad_waypoints_falls_back_to_static_map_file(caplog) -> None:
+    """校验不通过（相邻 1m < 2m）→ 回退静态航点文件，不写坏活动文件。"""
+    with tempfile.TemporaryDirectory() as td:
+        wp_dir = os.path.join(td, "sil_waypoints.d")
+        os.makedirs(wp_dir)
+        _write(os.path.join(wp_dir, "sil_waypoints_Town06.yaml"), "STATIC\n")
+        agent, target = _wp_agent(td, map_dir=wp_dir, active="active.yaml")
+        with caplog.at_level(logging.WARNING, logger="sil_bridge_agent"):
+            _boot_with_waypoints(agent, [
+                {"x": 523.56, "y": 41.73, "z": 0.3, "yaw": 0.0},
+                {"x": 524.56, "y": 41.73, "z": 0.3, "yaw": 0.0},
+            ])
+        assert _read(target) == "STATIC\n"
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "boot 航点校验未通过" in text
+
+
+# ---------------------------------------------------------------------------
 # 子进程隔离探针（V0.2.11）
 # ---------------------------------------------------------------------------
 # 2026-12-03 现场（第四轮，py-spy 坐实）：进程内 list_topics C 调用一旦挂起永不
