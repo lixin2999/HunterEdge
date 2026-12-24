@@ -239,6 +239,7 @@ auto_mission_node:
     cruise_reach_dist: 0.6           # 到达判定距离（m），需 ≥ 阿克曼停车精度
     cruise_brake_dist: 2.0           # 接近目标开始线性减速的距离（m）
     cruise_kp_yaw: 1.2               # 航向 P 增益
+    cruise_kd_yaw: 0.0               # 航向 D 增益（V0.5.5：实车默认关闭；SIL 巡航由航点 YAML 写 0.4）
     cruise_max_yaw_rate: 0.5         # 最大角速度（rad/s），硬上限
     cruise_yaw_slow_deg: 45.0        # 航向偏差超过此角度降速（度）
     cruise_min_turn_radius: 1.9      # HUNTER-SE 最小转弯半径（m），|w| ≤ v/R

@@ -219,6 +219,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # 实名订阅最新一轮，一个都看不见才退回正则；发现线程持续巡检（换轮次自动跟上、
     # 并终止旧会话），同时把「看不见 Topic」「拿不到分区」两种完全静默的失败点名。
     "topic_discovery_interval_s": 5.0,
+    "idle_discovery_interval_s": 60.0,   # 无会话空闲时巡检退避上限（V0.5.5）
     "topic_discovery_timeout_s": 5.0,
     # V0.2.11：元数据探针改**子进程隔离**（meta_probe.py）：每轮巡检 spawn 短命
     # 子进程查一次 list_topics，超时父进程直接 kill——零线程、零句柄、零泄漏。
@@ -1382,8 +1383,13 @@ class SilBridgeAgent:
         再抢一次元数据只会与启动期/用例相互覆盖。
         """
         interval = max(1.0, float(self.config.get("topic_discovery_interval_s", 5.0)))
+        # V0.5.5：无会话（如 session stop 后）时指数退避到 idle_discovery_interval_s——
+        # 现场结束后空转 9 分钟仍每 5s 起子进程探元数据（巡检 #846），纯浪费日志/CPU。
+        idle_interval = max(
+            interval, float(self.config.get("idle_discovery_interval_s", 60.0) or interval))
+        wait_s = interval
         while self.running:
-            self._rediscover_evt.wait(timeout=interval)
+            self._rediscover_evt.wait(timeout=wait_s)
             self._rediscover_evt.clear()
             if not self.running:
                 break
@@ -1393,6 +1399,11 @@ class SilBridgeAgent:
             except Exception as exc:  # noqa: BLE001  发现失败绝不影响消费
                 self._discovery_last_error = str(exc)
                 logger.warning("SIL Topic 发现异常（不影响消费循环）：%s", exc)
+            # 会话活跃回到基础周期；空闲则逐步退避（事件唤醒仍即时重选）
+            if self.session.active:
+                wait_s = interval
+            elif wait_s < idle_interval:
+                wait_s = min(idle_interval, wait_s * 2.0)
 
     def producer_loop(self) -> None:
         """生产者投递证实轮询（confluent_kafka 回调只在 poll/flush 时触发）。"""
@@ -1784,12 +1795,18 @@ class SilBridgeAgent:
         if step_id is None:
             step_id = envelope_step_id(meta)
         frame_sim_ts = self._frame_sim_ts   # V0.5.0 E-A：_frame_sim_ts 与 sim_clock 同源
-        self.session.note_sensor(
+        # V0.5.5：ego_state 为会话时钟权威；混钟流（如另一套绝对时间）的 sim_ts
+        #   既不推进会话时钟/步序缓存，也不推进 /clock 中继。
+        clock_ok = self.session.note_sensor(
             stream, now,
             sim_ts=frame_sim_ts, step_id=step_id, seq=envelope_seq(envelope),
         )
         if frame_sim_ts is not None:
-            self.sim_clock.note_sim_ts(frame_sim_ts, now=now)
+            if clock_ok:
+                self.sim_clock.note_sim_ts(frame_sim_ts, now=now)
+            else:
+                # 混钟帧：本帧 ROS stamp 改用会话权威时钟，避免单流时间戳跳变
+                self._frame_sim_ts = self.session.sim_ts
         # V0.3.7：限频用**帧自身时间戳**而不是处理时刻。consumer.poll(0.2) 逐条吐出同一
         #   fetch 批的积压消息，连续处理的时间差是微秒级；用处理时刻会把 14.9Hz 的
         #   ego_state 砍到 6.1Hz（现场 10s 窗口：收 61 + 限频丢 88 ⇒ 59% 误丢，配置 20fps）。

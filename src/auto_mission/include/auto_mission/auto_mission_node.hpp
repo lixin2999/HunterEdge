@@ -476,6 +476,9 @@ private:
   double cruise_reach_dist_{0.6};        // 到达判定距离（m），≥阿克曼停车精度
   double cruise_brake_dist_{2.0};        // 进入减速区的距离（m）
   double cruise_kp_yaw_{1.2};            // 航向 P 增益
+  double cruise_kd_yaw_{0.0};            // 航向 D 增益（V0.5.5；0=关闭，SIL 巡航 YAML 写 0.4）
+  double cruise_prev_yaw_err_{0.0};      // 上一拍航向偏差（D 项差分状态）
+  rclcpp::Time cruise_prev_yaw_ts_{0, 0, RCL_SYSTEM_TIME};  // 上一拍控制律时刻（D 项差分）
   double cruise_max_yaw_rate_{0.5};      // 最大角速度（rad/s），硬上限
   double cruise_yaw_slow_deg_{45.0};     // 航向偏差超过此值降速（度）
   double cruise_min_turn_radius_{1.9};   // HUNTER-SE 最小转弯半径（m），|w| ≤ v/R

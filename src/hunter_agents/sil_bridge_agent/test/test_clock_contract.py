@@ -190,6 +190,52 @@ def test_repeat_boot_refreshes_trace_idempotently() -> None:
     assert s.stats(now=100.2)["sensor_frames"] == {"lidar": 1}
 
 
+def test_note_sensor_ego_state_is_clock_authority() -> None:
+    """V0.5.5：ego_state 写入权威时钟；偏差 >5s 的混钟流被拒但帧计数保留。"""
+    s = SessionState()
+    s.handle_session(_session("boot", sim_ts=1.0, step_id=20), now=100.0)
+    assert s.note_sensor("ego_state", now=100.1, sim_ts=1.2, step_id=21) is True
+    assert s.sim_ts == 1.2 and s.step_id == 21
+
+    # 混钟流（如 CARLA 绝对时间）不推进时钟/步序，也不影响控制回传时钟
+    assert s.note_sensor("lidar", now=100.2, sim_ts=1.0e6, step_id=999) is False
+    assert s.sim_ts == 1.2 and s.step_id == 21
+    frame = s.pop_control(1.0, 0.0, now=100.3)
+    assert frame is not None and frame["sim_ts"] == 1.2 and frame["step_id"] == 21
+    assert s.stats(now=100.3)["sensor_frames"]["lidar"] == 1
+
+    # 同轮内偏差在容差内的流仍可推进会话时钟
+    assert s.note_sensor("rgb", now=100.4, sim_ts=1.3, step_id=22) is True
+    assert s.sim_ts == 1.3 and s.step_id == 22
+
+
+def test_note_sensor_without_sim_ts_returns_true() -> None:
+    """旧版帧无 sim_ts：不构成拒收，不得清空已缓存时钟。"""
+    s = SessionState()
+    s.handle_session(_session("boot", sim_ts=2.0, step_id=40), now=100.0)
+    assert s.note_sensor("lidar", now=100.1) is True
+    assert s.sim_ts == 2.0 and s.step_id == 40
+
+
+def test_note_sensor_legacy_without_ego_authority_accepts_any_clock() -> None:
+    """旧版 boot 无 sim_ts：尚无权威时钟时不启用混钟门控（向后兼容）。"""
+    s = SessionState()
+    s.handle_session(_session("boot"), now=100.0)
+    assert s.note_sensor("lidar", now=100.1, sim_ts=1234.5, step_id=7) is True
+    assert s.sim_ts == 1234.5 and s.step_id == 7
+
+
+def test_session_switch_resets_ego_clock_authority() -> None:
+    """切换实例必须清空旧会话的 ego 权威时钟（否则新会话首帧可能被误拒）。"""
+    s = SessionState()
+    s.handle_session(_session("boot", sim_ts=100.0), now=100.0)
+    s.note_sensor("ego_state", now=100.1, sim_ts=100.5)
+    assert s.note_sensor("lidar", now=100.2, sim_ts=900.0) is False
+    s.handle_session(_session("boot", sim_id=OTHER, sim_ts=0.5), now=101.0)
+    assert s.note_sensor("lidar", now=101.1, sim_ts=1.0, step_id=3) is True
+    assert s.sim_ts == 1.0 and s.step_id == 3
+
+
 def test_clock_values_stay_finite() -> None:
     """非有限 sim_ts 不得进入会话缓存（codec 层已挡，双保险断言）。"""
     assert envelope_sim_ts({"sim_ts": math.inf}) is None

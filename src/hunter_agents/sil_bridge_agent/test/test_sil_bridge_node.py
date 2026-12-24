@@ -1957,7 +1957,8 @@ def test_boot_waypoints_written_in_ros_frame() -> None:
         )
         body = _read(target)
         assert "auto_mission_node:" in body
-        assert "cruise_max_speed: 1.2" in body
+        # V0.5.5：默认巡航速度保守化为 1.0（原 1.2 易在窄道/偏道时摆头）
+        assert "cruise_max_speed: 1.0" in body
         assert '"523.56,-41.73,0.7854,检查点1"' in body
         assert '"543.56,-41.73,0.0000,检查点2"' in body
 
@@ -2437,6 +2438,102 @@ def test_clock_discipline_wall_never_warns(caplog, monkeypatch):
     caplog.clear()
     agent._check_clock_discipline()
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# ---------------------------------------------------------------------------
+# V0.5.5：ego_state 时钟权威 + 混钟流门控
+# ---------------------------------------------------------------------------
+def test_mixed_clock_stream_does_not_advance_session_clock() -> None:
+    """偏差 >5s 的混钟流不推进会话时钟/步进号，也不推进 /clock 中继。"""
+    agent = _agent(sil_clock_source="sim")
+    boot_meta = {"phase": "boot", "sim_id": SIM, "scene_id": "SCN-2056",
+                 "map_id": "Town03", "sim_ts": 1.0}
+    agent.on_message(_env("session", b"", boot_meta, sim_ts=1.0), TOPIC)
+    agent.on_message(_env("ego_state", _ego_payload(), sim_ts=2.0), TOPIC)
+    assert agent.session.sim_ts == 2.0
+    assert agent.sim_clock.stamp == 2.0
+
+    # 混钟流（如 CARLA 绝对时间）：被门控，权威时钟保持不变
+    payload = _lidar_payload([(1.0, 2.0, 3.0, 4.0)])
+    agent.on_message(_env("lidar", payload, {"point_bytes": 16}, sim_ts=1.0e6), TOPIC)
+    assert agent.session.sim_ts == 2.0
+    assert agent.sim_clock.stamp == 2.0
+
+    # 同轮正常流（偏差在容差内）仍可推进
+    agent.on_message(_env("lidar", payload, {"point_bytes": 16}, sim_ts=2.1), TOPIC)
+    assert agent.session.sim_ts == 2.1
+    assert agent.sim_clock.stamp == 2.1
+
+
+# ---------------------------------------------------------------------------
+# V0.5.5：无会话空闲时 Topic 发现巡检指数退避
+# ---------------------------------------------------------------------------
+class _RecordingWaitEvent:
+    """记录 discovery_loop 每次 wait 的 timeout，并在第 N 次后关停循环。"""
+
+    def __init__(self, agent, stop_after: int) -> None:
+        self._agent = agent
+        self._stop_after = stop_after
+        self.waits = []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if len(self.waits) >= self._stop_after:
+            self._agent.running = False
+        return False
+
+    def clear(self) -> None:
+        pass
+
+    def set(self) -> None:
+        pass
+
+
+def _discovery_agent(**overrides):
+    agent = _agent(**overrides)
+    agent._discover_sensor_topic = lambda defer_subscribe=False: ""
+    agent._diagnose_silence = lambda now: None
+    agent.running = True
+    return agent
+
+
+def test_discovery_loop_backs_off_when_idle() -> None:
+    """无会话时巡检间隔 5→10→20 指数退避并封顶 idle_discovery_interval_s。"""
+    agent = _discovery_agent(topic_discovery_interval_s=5.0,
+                             idle_discovery_interval_s=20.0)
+    evt = _RecordingWaitEvent(agent, stop_after=5)
+    agent._rediscover_evt = evt
+
+    agent.discovery_loop()
+
+    assert agent.session.active is False
+    assert evt.waits == [5.0, 10.0, 20.0, 20.0, 20.0]
+
+
+def test_discovery_loop_uses_base_interval_when_session_active() -> None:
+    """会话活跃时不退避，恒按基础周期巡检。"""
+    agent = _discovery_agent(topic_discovery_interval_s=5.0,
+                             idle_discovery_interval_s=60.0)
+    _boot(agent)
+    assert agent.session.active is True
+    evt = _RecordingWaitEvent(agent, stop_after=3)
+    agent._rediscover_evt = evt
+
+    agent.discovery_loop()
+
+    assert evt.waits == [5.0, 5.0, 5.0]
+
+
+def test_discovery_loop_idle_interval_never_below_base() -> None:
+    """idle_discovery_interval_s 配得比基础周期还小时仍以基础周期为准。"""
+    agent = _discovery_agent(topic_discovery_interval_s=5.0,
+                             idle_discovery_interval_s=2.0)
+    evt = _RecordingWaitEvent(agent, stop_after=4)
+    agent._rediscover_evt = evt
+
+    agent.discovery_loop()
+
+    assert evt.waits == [5.0, 5.0, 5.0, 5.0]
 
 
 def main() -> int:

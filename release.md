@@ -8376,6 +8376,61 @@ sudo systemctl start hunter-edge
 - `sil_bridge_params.yaml`：头注版本联动（V0.5.4 / HunterSim V3.12.4，注明仅新增 `sil_waypoints.py`、YAML 键集不变）。
 - HunterCore：`contracts/kafka/schemas/carla_edge_sensor.schema.json`、`contracts/kafka/topics.yaml`、`docs/HUNTER仿真数据接口规范.md`（V1.3）同步 `meta.waypoints`。
 
+---
+
+## V0.5.5（Date：2026-12-24）
+
+**真 SIL「车辆不停左右转向、无法沿车道直行」全量修复车端侧：时钟权威（ego_state）+ 混钟门控、空闲巡检指数退避、`CRUISE_PARAMS` 横向保守化、`auto_mission` 航向 P+D 与无会话不发 `/cmd_vel`**——配套 HunterCore V1.30.5 / HunterSim V3.12.8。本版为**修复（修订号递增）**：新增 1 个 YAML 键 `idle_discovery_interval_s`（默认 60.0）；`auto_mission` 新增参数 `cruise_kd_yaw`（默认 0.0=关闭，实车行为不变）；不新增/修改 ROS 话题/消息/服务、不改 Kafka 契约。
+
+### 一、变更
+
+1. **时钟权威与混钟门控（`sil_bridge_agent/session.py`）**：
+   - 新增 `_CLOCK_MIX_GUARD_S = 5.0`；`SessionState` 新增 `_ego_sim_ts` 作为会话时钟权威：`ego_state` 帧的 `sim_ts` 直接刷新权威并推进计时，boot 帧 `sim_ts` 只做种子（小于当前权威时不覆盖），换会话重置。
+   - `note_sensor()` 返回 `bool` 表示本帧 `sim_ts` 是否被接受：非 `ego_state` 流当 `abs(ts - _ego_sim_ts) > 5.0` 时返回 `False` 且**不推进** `_last_sim_ts`/`_last_step_id`/`_track_sim_clock_locked`（防异构/旧版流把控制帧 `sim_ts` 与 `/clock` 拖偏）；`sim_ts` 为 `None` 或尚无权威时返回 `True`（旧版本兼容）。
+2. **空闲巡检指数退避（`sil_bridge_agent.py` / `sil_bridge_params.yaml`）**：
+   - `DEFAULT_CONFIG` 新增 `idle_discovery_interval_s: 60.0`（YAML 同步新增同名键）；`discovery_loop` 无会话时 wait 时间从基础间隔起指数翻倍、封顶 `max(interval, idle_discovery_interval_s)`，`session.active` 时回基础间隔（空闲不再空转刷日志）。
+   - `on_message` 仅当 `clock_ok` 时调用 `sim_clock.note_sim_ts`，否则 `_frame_sim_ts = session.sim_ts`（沿用权威时钟）。
+3. **巡航横向参数保守化（`sil_waypoints.py` / `tools/gen_sil_waypoints.py` / `sil_waypoints.example.yaml`）**：
+   - `CRUISE_PARAMS`：`cruise_max_speed` 1.2→1.0、`cruise_turn_speed` 0.8→0.6、新增 `cruise_reach_dist` 0.6 / `cruise_brake_dist` 2.0、`cruise_kp_yaw` 1.2→0.6、新增 `cruise_kd_yaw` 0.4、`cruise_max_yaw_rate` 0.5→0.35、`cruise_yaw_slow_deg` 45→25、`cruise_min_turn_radius` 1.9→4.0（≥ 仿真物理极限 3.44m）。
+4. **`auto_mission` 航向 P+D 与待命心跳（`auto_mission_node.{hpp,cpp}` / `autonomous_nav_params.yaml`）**：
+   - 新增参数 `cruise_kd_yaw`（默认 0.0，实车行为不变；SIL 航点 YAML 写 0.4）；航向控制律改 P+D（差分 dt 限幅 `[1e-3, 1.0]s`，状态 `cruise_prev_yaw_err_`/`cruise_prev_yaw_ts_`）；`reloadWaypointsFromFile` 动参表新增 `cruise_kd_yaw`；`autonomous_nav_params.yaml` 补注释。
+   - 待命心跳：无会话且 `/Odometry` 超 `cruise_odom_timeout_` 时不再持续发零速 `/cmd_vel`（30s 限频 INFO「[待命心跳] 无会话（/Odometry 超时），暂停发零速 /cmd_vel」）；真正断流时由 `cruise_cmd_published_` 只补一帧零速。
+5. **单测（238 → 246 passed）**：
+   - `test_clock_contract.py` +4（ego_state 权威 / 混钟拒绝 / boot 种子不降权威 / 换会话重置）；
+   - `test_sil_bridge_node.py` +3 discovery 退避（空闲翻倍封顶、会话恢复基础周期、默认配置）+1 混钟门控，及原 `cruise_max_speed` 断言 1.2→1.0。
+
+### 二、验证
+
+- HunterEdge：`python -m pytest src/hunter_agents/sil_bridge_agent/test -q` → **246 passed**（基线 238 + 8 新增）；`pytest src/hunter_bringup/test -q` → **4 passed**；`ruff check --select E,F,W --line-length 120` 改动文件 0 告警。
+- HunterSim 配套（V3.12.8）：`pytest tests -q --ignore=tests\performance` → **2152 passed**（版本单一事实源、场景时钟 `sim_ts`+`meta.carla_ts`、默认 fps 降载、航点 4m×16、SIL 判据与终态 failed、日志隔离、`sim_data` 可观测、资产降级告警）。
+- HunterCore 配套（V1.30.5）：`scripts/verify_data_layer.py` → **37 项通过，0 失败**；`scripts/verify_infra.py` → **全部校验通过**（本版无契约/DDL 变更）。
+
+### 三、未闭环（如实标注）
+
+- 本机 Windows 无 ROS2/colcon：`colcon build` 未重编、真 SIL 实机复测待 Jetson 现场执行。
+- 验收锚点（待现场确认）：`/clock` 与 `ego_state` 时钟同轴且无混钟回退；无会话时 `/cmd_vel` 不再持续零速刷；真 SIL 弯道场景自车沿车道直行（`cruise_kp_yaw=0.6` + `cruise_kd_yaw=0.4`、`cruise_min_turn_radius=4.0`）；仿真端 `sil_lane_departure`/`sil_waypoints_not_completed` 不再触发。
+
+### 四、部署
+
+- Jetson：同步代码后 `rm -rf build/auto_mission install/auto_mission && colcon build --symlink-install --packages-select sil_bridge_agent auto_mission`（`auto_mission` 为 C++ 必干净重编），确认 `sil_bridge_params.yaml` 含 `idle_discovery_interval_s: 60.0`，随后重跑 `bash src/hunter_bringup/scripts/hunter_sil_up.sh`。
+- 仿真机：配套升级 HunterSim 3.12.8（`uv pip install -e .` + `huntersim down && huntersim up`）。
+- 平台：无动作（HunterCore V1.30.5 无契约变更，无需重建镜像/重放 DDL/重下发 ConfigMap）。
+
+### 五、兼容性
+
+- 新增 1 个 YAML 键 `idle_discovery_interval_s`（缺省取 `DEFAULT_CONFIG` 60.0，旧 YAML 不写亦可）；`cruise_kd_yaw` 默认 0.0（关闭 D 项），实车巡航行为不变，仅 SIL 航点 YAML 显式置 0.4。
+- `note_sensor()` 返回 `bool`：旧调用方若忽略返回值行为不变；`sim_ts` 缺失/旧仿真端仍返回 `True` 兼容。
+- 不新增/修改 ROS 话题、消息、服务，不改 Kafka 契约。
+- 回滚：回退 V0.5.5 代码重新 `colcon build` 即恢复；无数据/配置迁移（`idle_discovery_interval_s` 键保留无害）。
+
+### 六、文档同步
+
+- `README.md`：版本头 V2.70/V0.5.5（置顶 V0.5.5 要点，原 V2.69/V0.5.4 保留）。
+- `User_Manual.md`：版本头 V2.70/V0.5.5 与 V0.5.5 现场可见变化。
+- `Deployment_Guide.md`：版本头/关联文档（V2.70、release.md V0.0.1~V0.5.5）与 V2.70 相对 V2.69 主要变化。
+- `sil_bridge_params.yaml`：头注版本联动（V0.5.5 / HunterSim V3.12.8，注明新增 `idle_discovery_interval_s`）。
+- HunterCore：`release.md` 新增 V1.30.5 配套复验条目（无契约变更）。
+
 
 
 

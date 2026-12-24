@@ -313,6 +313,8 @@ void AutoMissionNode::declareParameters()
   declare_parameter("cruise_reach_dist", 0.6);
   declare_parameter("cruise_brake_dist", 2.0);
   declare_parameter("cruise_kp_yaw", 1.2);
+  // V0.5.5：航向 D 增益（默认 0 = 关闭，实车行为不变；SIL 巡航 YAML 写 0.4 阻尼蛇行）
+  declare_parameter("cruise_kd_yaw", 0.0);
   declare_parameter("cruise_max_yaw_rate", 0.5);
   declare_parameter("cruise_yaw_slow_deg", 45.0);
   declare_parameter("cruise_min_turn_radius", 1.9);
@@ -392,6 +394,7 @@ void AutoMissionNode::declareParameters()
   cruise_reach_dist_      = get_parameter("cruise_reach_dist").as_double();
   cruise_brake_dist_      = get_parameter("cruise_brake_dist").as_double();
   cruise_kp_yaw_          = get_parameter("cruise_kp_yaw").as_double();
+  cruise_kd_yaw_          = get_parameter("cruise_kd_yaw").as_double();
   cruise_max_yaw_rate_    = get_parameter("cruise_max_yaw_rate").as_double();
   cruise_yaw_slow_deg_    = get_parameter("cruise_yaw_slow_deg").as_double();
   cruise_min_turn_radius_ = get_parameter("cruise_min_turn_radius").as_double();
@@ -603,6 +606,7 @@ static bool parseYamlScalar(const std::string & content, const char * key, doubl
 static const char * const kReloadParamKeys[] = {
   "cruise_max_speed", "cruise_min_speed", "cruise_turn_speed",
   "cruise_reach_dist", "cruise_brake_dist", "cruise_kp_yaw",
+  "cruise_kd_yaw",
   "cruise_max_yaw_rate", "cruise_yaw_slow_deg", "cruise_min_turn_radius",
   "cruise_odom_timeout",
 };
@@ -723,6 +727,7 @@ bool AutoMissionNode::reloadWaypointsFromFile(std::string & msg)
     {"cruise_reach_dist", &AutoMissionNode::cruise_reach_dist_},
     {"cruise_brake_dist", &AutoMissionNode::cruise_brake_dist_},
     {"cruise_kp_yaw", &AutoMissionNode::cruise_kp_yaw_},
+    {"cruise_kd_yaw", &AutoMissionNode::cruise_kd_yaw_},
     {"cruise_max_yaw_rate", &AutoMissionNode::cruise_max_yaw_rate_},
     {"cruise_yaw_slow_deg", &AutoMissionNode::cruise_yaw_slow_deg_},
     {"cruise_min_turn_radius", &AutoMissionNode::cruise_min_turn_radius_},
@@ -844,6 +849,20 @@ void AutoMissionNode::cruiseControlStep()
       state_ == MissionState::MAPPING)
     {
       const rclcpp::Time now = this->now();
+      // V0.5.5：无会话（仿真端未建会话 → 上行断流 → /Odometry 无帧）时不发 cmd，
+      //   避免车端结束后仍 5Hz 空转发零速帧。
+      double odom_age = 1e9;
+      {
+        std::lock_guard<std::mutex> lk(data_mutex_);
+        if (last_lio_odom_arrive_.seconds() > 0.0) {
+          odom_age = (now - last_lio_odom_arrive_).seconds();
+        }
+      }
+      if (odom_age > cruise_odom_timeout_) {
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 30000,
+          "[待命心跳] 无会话（/Odometry 超时），暂停发零速 /cmd_vel");
+        return;
+      }
       const double idle_age = (last_idle_cmd_.seconds() <= 0.0) ?
         1e9 : (now - last_idle_cmd_).seconds();
       if (idle_age >= 1.0 / mapping_idle_cmd_hz_) {
@@ -879,7 +898,11 @@ void AutoMissionNode::cruiseControlStep()
   const double lio_age = (lio_arrive.seconds() <= 0.0) ?
     1e9 : (this->now() - lio_arrive).seconds();
   if (lio_age > cruise_odom_timeout_) {
-    publishCruiseCmd(0.0, 0.0);
+    // V0.5.5：无会话（/Odometry 断流）时不再持续发零速 cmd；仅刚断流时补一帧零速
+    if (cruise_cmd_published_) {
+      publishCruiseCmd(0.0, 0.0);
+      cruise_cmd_published_ = false;
+    }
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000,
       "[巡航] FAST-LIO2 /Odometry 超时（>%.1fs），停车等待", cruise_odom_timeout_);
     return;
@@ -979,7 +1002,19 @@ void AutoMissionNode::cruiseControlStep()
           cruise_max_speed_ * dist / cruise_brake_dist_));
   }
 
+  // V0.5.5：P + D 航向控制律（D 项抑制远航点下的持续过调/蛇行；默认 kd=0
+  //   时与旧纯 P 行为完全一致）。差分用上一拍时刻，dt 越界（暂停/切点）不累加。
   double w = cruise_kp_yaw_ * yaw_err;
+  const rclcpp::Time law_now = this->now();
+  if (cruise_kd_yaw_ != 0.0 && cruise_prev_yaw_ts_.seconds() > 0.0) {
+    const double dt = (law_now - cruise_prev_yaw_ts_).seconds();
+    if (dt >= 1e-3 && dt <= 1.0) {
+      const double yaw_err_rate = wrapAngle(yaw_err - cruise_prev_yaw_err_) / dt;
+      w += cruise_kd_yaw_ * yaw_err_rate;
+    }
+  }
+  cruise_prev_yaw_err_ = yaw_err;
+  cruise_prev_yaw_ts_ = law_now;
   // 角速度硬上限
   w = std::clamp(w, -cruise_max_yaw_rate_, cruise_max_yaw_rate_);
   // 阿克曼几何约束：转弯半径 R = v/|w| ≥ R_min（HUNTER-SE 无法原地转向）

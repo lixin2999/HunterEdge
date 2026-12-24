@@ -37,9 +37,21 @@ CRUISE_PARAMS: List[Tuple[str, Any]] = [
     #   `自车状态 速度 0.00 m/s`、218.6s 仅位移 0.22m（≈0.001 m/s）。该值同时
     #   低于验收口径，故回调到可执行区间。cruise_min_speed / cruise_turn_speed
     #   一并显式写入，否则落 C++ 默认（0.2 / 0.4），转弯段会被压到验收线以下。
-    ("cruise_max_speed", 1.2),      # m/s，SIL 直行速度上限（须可执行且达验收口径）
+    # V0.5.5：真 SIL「车辆不停左右转向、无法沿车道直行」全量修复——原
+    #   max_speed=1.2 / turn_speed=0.8 / kp_yaw=1.2 / max_yaw_rate=0.5 /
+    #   R_min=1.9 使 w 指令恒饱和到满舵（仿真物理极限横摆率仅 v·tan(0.7)/2.9
+    #   ≈0.29·v，最小转弯半径≈3.44m），纯 P 在 20m 远航点下持续过调形成
+    #   极限环蛇行。保守化并增航向 D 项阻尼，先保证能沿车道直行。
+    ("cruise_max_speed", 1.0),      # m/s，SIL 直行速度上限（须可执行且达验收口径）
     ("cruise_min_speed", 0.3),      # m/s，接近航点减速下限（必须 < cruise_max_speed）
-    ("cruise_turn_speed", 0.8),     # m/s，航向偏差 > cruise_yaw_slow_deg 时限速
+    ("cruise_turn_speed", 0.6),     # m/s，航向偏差 > cruise_yaw_slow_deg 时限速
+    ("cruise_reach_dist", 0.6),     # m，到达判定距离（≥ 阿克曼停车精度）
+    ("cruise_brake_dist", 2.0),     # m，开始线性减速的距离
+    ("cruise_kp_yaw", 0.6),         # 航向 P 增益（原 1.2，远航点下过调）
+    ("cruise_kd_yaw", 0.4),         # 航向 D 增益（V0.5.5：阻尼振荡，抑制蛇行）
+    ("cruise_max_yaw_rate", 0.35),  # 最大角速度（rad/s，原 0.5）
+    ("cruise_yaw_slow_deg", 25.0),  # 航向偏差超过此角度降速（度，原 45）
+    ("cruise_min_turn_radius", 4.0),  # 最小转弯半径（m，须 ≥ 仿真物理极限 3.44m）
     ("cruise_standoff_m", 1.5),
     ("cruise_curb_margin_m", 1.0),
     ("waypoint_xytol", 0.5),

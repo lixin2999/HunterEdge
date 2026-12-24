@@ -37,15 +37,16 @@
 #   不含 cruise_* 键，实车走 C++ 默认（1.0 / 0.2）。
 auto_mission_node:
   ros__parameters:
-    cruise_max_speed: 1.2            # SIL 直行速度上限（m/s）：须能被仿真端执行且达验收口径
-    cruise_turn_speed: 0.8           # 航向偏差 > cruise_yaw_slow_deg 时的限速（m/s），勿低于验收线
+    cruise_max_speed: 1.0            # SIL 直行速度上限（m/s）：须能被仿真端执行且达验收口径
+    cruise_turn_speed: 0.6           # 航向偏差 > cruise_yaw_slow_deg 时的限速（m/s），勿低于验收线
     cruise_min_speed: 0.3            # 接近航点减速下限（m/s），必须 < cruise_max_speed
     cruise_reach_dist: 0.6           # 到达判定距离（m）
     cruise_brake_dist: 2.0           # 开始线性减速的距离（m）
-    cruise_kp_yaw: 1.2               # 航向 P 增益
-    cruise_max_yaw_rate: 0.5         # 最大角速度（rad/s）
-    cruise_yaw_slow_deg: 45.0        # 航向偏差超过此角度降速（度）
-    cruise_min_turn_radius: 1.9      # HUNTER-SE 最小转弯半径（m）
+    cruise_kp_yaw: 0.6               # 航向 P 增益（V0.5.5：原 1.2 过调）
+    cruise_kd_yaw: 0.4               # 航向 D 增益（V0.5.5：阻尼振荡、抑制蛇行）
+    cruise_max_yaw_rate: 0.35        # 最大角速度（rad/s，V0.5.5：原 0.5）
+    cruise_yaw_slow_deg: 25.0        # 航向偏差超过此角度降速（度，V0.5.5：原 45）
+    cruise_min_turn_radius: 4.0      # 最小转弯半径（m，V0.5.5：须 ≥ 仿真物理极限 3.44m）
     cruise_cmd_rate: 20.0            # /cmd_vel 发布频率（Hz）
     cruise_odom_timeout: 1.0         # /Odometry 超时（s），超时停车等待
 

@@ -68,6 +68,11 @@ QUALITY_SEND_INTERVAL_S = 1.0
 #: 仿真时钟“推进”的浮点容差（相邻 sim_ts 差值需大于此值才算前进）。
 _CLOCK_ADVANCE_EPS_S = 1e-9
 
+#: V0.5.5：非 ego_state 流与 ego_state 时钟的允许偏差（秒）。
+#: 上行信封 sim_ts 以场景 tick 时钟为准、ego_state 为权威；若某流因版本不匹配
+#: 仍携带 CARLA 绝对时间等另一套时钟，偏差远超此值，不得污染控制帧时钟与 /clock。
+_CLOCK_MIX_GUARD_S = 5.0
+
 
 class SimClockRelay:
     """仿真时钟中继状态机（V0.5.0 E-A；纯逻辑，不依赖 rclpy）。
@@ -197,6 +202,8 @@ class SessionState:
         # 以及 boot 帧携带的 run/标定/种子（会话绑定与复现溯源）。
         self._last_sim_ts: Optional[float] = None
         self._last_step_id: Optional[int] = None
+        # V0.5.5：ego_state（或 boot）写入的时钟权威，用于门控混钟流的 sim_ts
+        self._ego_sim_ts: Optional[float] = None
         self._run_id = ""
         self._calib_version = ""
         self._seed: Optional[int] = None
@@ -318,6 +325,10 @@ class SessionState:
                     # V0.5.2：单调取大（重发 boot 不回退已见时钟/步序）
                     if self._last_sim_ts is None or boot_sim_ts > self._last_sim_ts:
                         self._last_sim_ts = boot_sim_ts
+                    # V0.5.5：boot 时钟同样种子化 ego 权威时钟（首个 ego_state 到达前
+                    # 仍需门控混钟流；ego_state 到达后以其为准覆盖）
+                    if self._ego_sim_ts is None or boot_sim_ts > self._ego_sim_ts:
+                        self._ego_sim_ts = boot_sim_ts
                 boot_step_id = envelope_step_id(meta)
                 if boot_step_id is not None:
                     if self._last_step_id is None or boot_step_id > self._last_step_id:
@@ -350,6 +361,7 @@ class SessionState:
         self._stop_zero_pending = False
         self._last_sim_ts = None
         self._last_step_id = None
+        self._ego_sim_ts = None
         self._run_id = ""
         self._calib_version = ""
         self._seed = None
@@ -384,7 +396,7 @@ class SessionState:
         sim_ts: Optional[float] = None,
         step_id: Optional[int] = None,
         seq: Optional[int] = None,
-    ) -> None:
+    ) -> bool:
         """记录一帧已接受的传感器（刷新看门狗时间戳 + 分流计数）。
 
         V0.2.0：``sim_ts``/``step_id`` 非 None 时同步刷新会话时钟缓存
@@ -393,6 +405,15 @@ class SessionState:
         V0.5.0 E-B：同时维护逐流质量统计——``recv`` 计数、上行信封 ``seq``
         → ``seq_gaps``（缺口帧数，与仿真端 data_quality 同口径）与仿真时钟
         停滞观测（相邻推进的最大墙钟间隔 + 当前未推进时长）。
+
+        V0.5.5：以 ``ego_state`` 为时钟权威。ego_state 帧的 ``sim_ts`` 直接
+        更新权威时钟；其它流仅当其 ``sim_ts`` 与权威时钟偏差 ≤
+        :data:`_CLOCK_MIX_GUARD_S` 时才允许推进时钟缓存（防异构版本的
+        CARLA 绝对时间等混钟流把控制帧 sim_ts 与 /clock 拖偏）。
+
+        Returns:
+            本帧 ``sim_ts`` 是否被接受为会话时钟（混钟被拒为 False；
+            ``sim_ts`` 为 None 时返回 True，不构成拒收）。
         """
         now = time.time() if now is None else now
         with self._lock:
@@ -401,17 +422,29 @@ class SessionState:
             self._stream_recv[stream] = self._stream_recv.get(stream, 0) + 1
             if seq is not None:
                 self._track_stream_seq_locked(stream, int(seq))
+            clock_ok = True
             if sim_ts is not None:
-                self._track_sim_clock_locked(float(sim_ts), now)
-                # V0.5.2：多流并发乱序到达时旧帧不得把时钟/步序回退（否则控制回传
-                # 透传的 sim_ts/step_id 会倒退，仿真端帧屏障/时钟监测误判滞后）
-                if self._last_sim_ts is None or float(sim_ts) > self._last_sim_ts:
-                    self._last_sim_ts = float(sim_ts)
-            if step_id is not None:
+                ts = float(sim_ts)
+                is_ego = stream == "ego_state"
+                if is_ego:
+                    # 权威流：直接刷新权威时钟
+                    if self._ego_sim_ts is None or ts > self._ego_sim_ts:
+                        self._ego_sim_ts = ts
+                elif self._ego_sim_ts is not None and abs(ts - self._ego_sim_ts) > _CLOCK_MIX_GUARD_S:
+                    # 混钟流（如另一套绝对时间）：不推进会话时钟也不更新步序基线
+                    clock_ok = False
+                if clock_ok:
+                    self._track_sim_clock_locked(ts, now)
+                    # V0.5.2：多流并发乱序到达时旧帧不得把时钟/步序回退（否则控制回传
+                    # 透传的 sim_ts/step_id 会倒退，仿真端帧屏障/时钟监测误判滞后）
+                    if self._last_sim_ts is None or ts > self._last_sim_ts:
+                        self._last_sim_ts = ts
+            if step_id is not None and clock_ok:
                 if self._last_step_id is None or int(step_id) > self._last_step_id:
                     self._last_step_id = int(step_id)
             if self._stale:
                 self._stale = False
+            return clock_ok
 
     def note_drop(self, stream: str) -> None:
         """记录一帧在车端被丢弃（限频或解码/装配失败），计入 ``quality.recv.<stream>.drop``。"""
