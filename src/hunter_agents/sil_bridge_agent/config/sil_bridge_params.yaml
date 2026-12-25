@@ -1,4 +1,4 @@
-# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.5.5 / HunterSim V3.12.8；V0.5.5 新增键 idle_discovery_interval_s（默认 60.0），其余键集自 V0.5.2 起未变）
+# sil_bridge_params.yaml — 真 SIL 桥接 Agent 参数（HunterEdge V0.5.6 / HunterSim V3.12.9；V0.5.6 新增键 async_heavy_publish（默认 false，部署开 true），其余键集自 V0.5.5 起未变）
 #
 # ⚠ 安全约定：本文件**不写任何凭据**。Broker / SCRAM 口令 / mTLS 证书路径统一来自
 #   /etc/hunter/kafka/kafka.properties（目录 0750 / properties 0640 / 私钥 0600，不入版本库）。
@@ -143,6 +143,11 @@ sil_bridge_agent:
     depth_fps: 10.0
     imu_fps: 50.0
     ego_state_fps: 20.0
+    # V0.5.6：重流（点云/彩色图/深度图）异步发布 —— decode+publish 移出 Kafka 消费线程，
+    # 消费线程只做会话时钟/限频/入槽；避免重流解码阻塞消费循环致控制帧 sim_ts 冻结、
+    # 仿真端 sim_lag 看门狗反复强刹（2026-12-24 现场 148 次 active->sim_lag）。
+    # 内置默认 false（裸调用 on_message 路径不变），部署 YAML 置 true。
+    async_heavy_publish: true
 
     # ── 底盘反馈占位（SIL 无电池/电机模型）──
     # ⚠ battery_soc 置 0 会让 data_agent 持续误报 battery_low/battery_critical（事件风暴），

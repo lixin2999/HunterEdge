@@ -835,6 +835,12 @@ arm_and_verify() {
             | grep -q "sim_id=${sim_id}"; then
           bridge_armed=1; break
         fi
+        # V0.5.6：桥接日志行尚未落盘/未随 launch 日志透出时，但当轮切片里已有
+        #   auto_mission 的「自动巡航已启动」= 巡航实际已生效，同样算已 arm，
+        #   避免脚本兜底 `ros2 service call` 再发一次 start（现场双发重调起点）。
+        if grep -q "自动巡航已启动" "$round_log" 2>/dev/null; then
+          bridge_armed=1; break
+        fi
         sleep 0.5
       done
     fi

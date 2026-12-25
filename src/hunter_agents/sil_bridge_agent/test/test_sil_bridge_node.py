@@ -2536,6 +2536,69 @@ def test_discovery_loop_idle_interval_never_below_base() -> None:
     assert evt.waits == [5.0, 5.0, 5.0, 5.0]
 
 
+def test_default_async_heavy_publish_disabled_and_yaml_enables() -> None:
+    """V0.5.6：内置默认关（单测/裸默认不变），部署 YAML 开 true。"""
+    assert mod.DEFAULT_CONFIG["async_heavy_publish"] is False
+    yaml_path = os.path.abspath(os.path.join(
+        os.path.dirname(__file__), "..", "config", "sil_bridge_params.yaml"))
+    with open(yaml_path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    assert "async_heavy_publish: true" in text
+
+
+def test_async_heavy_publish_off_publishes_inline() -> None:
+    """开关关：重流在消费线程内 decode+publish（旧行为不变）。"""
+    agent = _agent()
+    _boot(agent)
+    _feed(agent, "lidar", _lidar_payload([(1.0, 2.0, 3.0, 4.0)]), {"point_bytes": 16})
+    assert len(agent.publishers["lidar"].published) == 1
+    assert agent._heavy_pending == {}
+
+
+def test_async_heavy_publish_defers_and_worker_publishes() -> None:
+    """开关开：消费线程只入槽，decode+publish 交独立 worker（不卡消费线程）。"""
+    agent = _agent(async_heavy_publish=True)
+    _boot(agent)
+    _feed(agent, "lidar", _lidar_payload([(1.0, 2.0, 3.0, 4.0)]), {"point_bytes": 16})
+    assert agent.publishers["lidar"].published == []
+    assert "lidar" in agent._heavy_pending
+    agent.running = True
+    agent._start_heavy_worker()
+    deadline = time.time() + 2.0
+    while agent.publishers["lidar"].published == [] and time.time() < deadline:
+        time.sleep(0.01)
+    agent.running = False
+    assert len(agent.publishers["lidar"].published) == 1
+    row = next(r for r in agent.telemetry.report()["rows"] if r["stream"] == "lidar")
+    assert row["recv_total"] == 1 and row["pub_total"] == 1
+
+
+def test_async_heavy_overwrite_keeps_latest_and_counts_drop() -> None:
+    """按流只保留最新一帧：旧帧被覆盖计入 drop，流水账「收=发+丢」对得上。"""
+    agent = _agent(async_heavy_publish=True)
+    _boot(agent)
+    _feed(agent, "lidar", _lidar_payload([(1.0, 2.0, 3.0, 4.0)]), {"point_bytes": 16})
+    _feed(agent, "lidar", _lidar_payload([(5.0, 6.0, 7.0, 8.0)]), {"point_bytes": 16})
+    assert len(agent._heavy_pending) == 1
+    assert agent.publishers["lidar"].published == []
+    row = next(r for r in agent.telemetry.report()["rows"] if r["stream"] == "lidar")
+    assert row["recv_total"] == 2
+    assert row["drop_total"] == 1
+    assert "异步发布覆盖" in row["reasons"]
+    payload, _meta, _ts = agent._heavy_pending["lidar"]
+    assert payload == _lidar_payload([(5.0, 6.0, 7.0, 8.0)])
+
+
+def test_async_heavy_worker_drains_pending_on_stop() -> None:
+    """停止信号后仍把槽内待发布帧排空，不丢最后一帧。"""
+    agent = _agent(async_heavy_publish=True)
+    _boot(agent)
+    _feed(agent, "lidar", _lidar_payload([(1.0, 2.0, 3.0, 4.0)]), {"point_bytes": 16})
+    agent.running = False
+    agent.heavy_publish_loop()
+    assert len(agent.publishers["lidar"].published) == 1
+
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

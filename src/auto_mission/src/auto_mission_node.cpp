@@ -320,6 +320,7 @@ void AutoMissionNode::declareParameters()
   declare_parameter("cruise_min_turn_radius", 1.9);
   declare_parameter("cruise_cmd_rate", 20.0);
   declare_parameter("cruise_odom_timeout", 1.0);
+  declare_parameter("cruise_stall_timeout_s", 8.0);
   // V0.2.13 SIL 首帧控制兜底：mapping 模式下未启动巡航时也按该频率发零速 /cmd_vel，
   //   <=0 = 关闭（实车默认，保持「非巡航态静默」语义）。SIL 由 launch 置 5.0。
   declare_parameter("mapping_idle_cmd_hz", 0.0);
@@ -400,6 +401,7 @@ void AutoMissionNode::declareParameters()
   cruise_min_turn_radius_ = get_parameter("cruise_min_turn_radius").as_double();
   cruise_cmd_rate_        = get_parameter("cruise_cmd_rate").as_double();
   cruise_odom_timeout_    = get_parameter("cruise_odom_timeout").as_double();
+  cruise_stall_timeout_s_ = get_parameter("cruise_stall_timeout_s").as_double();
   mapping_idle_cmd_hz_    = get_parameter("mapping_idle_cmd_hz").as_double();
   enable_mapping_remote_bridge_ = get_parameter("enable_mapping_remote_bridge").as_bool();
   remote_cmd_topic_       = get_parameter("remote_cmd_topic").as_string();
@@ -976,6 +978,9 @@ void AutoMissionNode::cruiseControlStep()
     if (next >= waypoints_.size()) {
       publishCruiseCmd(0.0, 0.0);
       cruise_active_ = false;
+      cruise_completed_ = true;   // V0.5.6：完成态幂等标记
+      cruise_best_dist_ = -1.0;
+      cruise_best_dist_ts_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
       RCLCPP_INFO(get_logger(),
         "[巡航] 全部 %zu 个航点巡航完成，车辆停车，建图继续进行。"
         "完成后 Ctrl+C 保存地图（或调用 /fast_lio2/map_save）",
@@ -983,6 +988,8 @@ void AutoMissionNode::cruiseControlStep()
       return;
     }
     current_wp_idx_ = next;
+    cruise_best_dist_ = -1.0;
+    cruise_best_dist_ts_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
     publishCruiseCmd(0.0, 0.0);   // 切换目标先停车一拍，下一拍重新起步
     return;
   }
@@ -991,6 +998,46 @@ void AutoMissionNode::cruiseControlStep()
   const double bearing = std::atan2(dy, dx);
   const double yaw_err = wrapAngle(bearing - yaw);
   const double aerr = std::fabs(yaw_err);
+
+  // ---- V0.5.6 不可达航点脱困（防原地绕最小转弯圆死锁）----
+  //   SIL 现场：到达终点后航点被重排回 0 → 目标落在车后且距离小于最小转弯半径，
+  //   |w| 被几何约束钉死在 v/R_min（转圈半径 = R_min），目标永在圆内不可达，
+  //   车辆无限绕圈（2026-12-24 实测 92s 固定 4m 圆）。两条脱困判据：
+  //   ① 目标在车后半区且已在最小转弯圆内侧（几何不可达）→ 直接跳过该点；
+  //   ② 连续 cruise_stall_timeout_s（默认 8s）dist 不减小 → 视为不可达跳过。
+  bool unreachable = (aerr > M_PI / 3.0) && (dist < cruise_min_turn_radius_);
+  bool stalled = false;
+  const rclcpp::Time law_ts = this->now();
+  if (cruise_best_dist_ < 0.0 || dist < cruise_best_dist_ - 0.05) {
+    cruise_best_dist_ = dist;
+    cruise_best_dist_ts_ = law_ts;
+  } else if (cruise_stall_timeout_s_ > 0.0 &&
+    cruise_best_dist_ts_.seconds() > 0.0 &&
+    (law_ts - cruise_best_dist_ts_).seconds() > cruise_stall_timeout_s_)
+  {
+    stalled = true;
+  }
+  if (unreachable || stalled) {
+    RCLCPP_WARN(get_logger(),
+      "[巡航] 航点 [%zu] %s 不可达/无进展（dist=%.2fm aerr=%.1f°，%s），跳过该点",
+      current_wp_idx_, wp.label.c_str(), dist, aerr * 180.0 / M_PI,
+      unreachable ? "目标在最小转弯圆内侧" : "超时无进展");
+    cruise_best_dist_ = -1.0;
+    cruise_best_dist_ts_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
+    const size_t skip_next = current_wp_idx_ + 1;
+    if (skip_next >= waypoints_.size()) {
+      publishCruiseCmd(0.0, 0.0);
+      cruise_active_ = false;
+      cruise_completed_ = true;
+      RCLCPP_INFO(get_logger(),
+        "[巡航] 全部 %zu 个航点处理完成（末点不可达跳过），车辆停车",
+        waypoints_.size());
+      return;
+    }
+    current_wp_idx_ = skip_next;
+    publishCruiseCmd(0.0, 0.0);
+    return;
+  }
 
   double v = cruise_max_speed_;
   if (aerr > cruise_yaw_slow_deg_ * M_PI / 180.0) {
@@ -1167,7 +1214,7 @@ void AutoMissionNode::startCruiseCallback(
     }
   }
 
-  bool same_waypoints = was_active && prev_waypoints.size() == waypoints_.size();
+  bool same_waypoints = prev_waypoints.size() == waypoints_.size();
   if (same_waypoints) {
     for (size_t i = 0; i < waypoints_.size(); ++i) {
       if (prev_waypoints[i].x != waypoints_[i].x ||
@@ -1179,9 +1226,23 @@ void AutoMissionNode::startCruiseCallback(
       }
     }
   }
+  // V0.5.6：完成态幂等——上一轮已跑完全部航点（cruise_completed_）且航点未变时，
+  //   重复 start（桥接重试 / 脚本兜底 / 外部误触发）不得把进度打回航点 0 重跑：
+  //   SIL 现场 sim 69s 跑到终点停车，0.2s 后又一次 start 将 current_wp_idx_ 归零，
+  //   车掉头开回 wp#0、到点后目标落在最小转弯圆内→原地绕圈 92s（“行人过后乱开”）。
+  if (same_waypoints && cruise_completed_ && !was_active) {
+    resp->success = true;
+    resp->message =
+      "自动巡航已完成（全部航点已到达），保持完成态不重启；如需重跑请先 stop_mapping_cruise 或切换航点";
+    RCLCPP_INFO(get_logger(), "[巡航] %s", resp->message.c_str());
+    return;
+  }
   if (!same_waypoints) {
     current_wp_idx_ = 0;
     cruise_obstacle_wait_ = false;
+    cruise_completed_ = false;
+    cruise_best_dist_ = -1.0;
+    cruise_best_dist_ts_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
   }
   cruise_active_ = true;
   std::ostringstream oss;
@@ -1200,11 +1261,25 @@ void AutoMissionNode::stopCruiseCallback(
   std_srvs::srv::Trigger::Response::SharedPtr resp)
 {
   if (!cruise_active_) {
+    // V0.5.6：完成态下 stop 虽无巡航可停，但必须清完成态（否则后续 start 永远被幂等挡回）
+    const bool had_completed = cruise_completed_;
+    cruise_completed_ = false;
+    cruise_best_dist_ = -1.0;
+    cruise_best_dist_ts_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
+    if (had_completed) {
+      resp->success = true;
+      resp->message = "自动巡航完成态已清除（可重新 start_mapping_cruise 从头跑）";
+      RCLCPP_INFO(get_logger(), "[巡航] %s", resp->message.c_str());
+      return;
+    }
     resp->success = true;
     resp->message = "当前没有进行中的自动巡航";
     return;
   }
   cruise_active_ = false;
+  cruise_completed_ = false;
+  cruise_best_dist_ = -1.0;
+  cruise_best_dist_ts_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
   publishCruiseCmd(0.0, 0.0);
   resp->success = true;
   resp->message = "自动巡航已停止，车辆安全停车（FAST-LIO2 建图继续进行）";
@@ -1286,6 +1361,9 @@ void AutoMissionNode::mainLoop()
     cancelCurrentGoal();
     if (cruise_active_) {
       cruise_active_ = false;
+      cruise_completed_ = false;
+      cruise_best_dist_ = -1.0;
+      cruise_best_dist_ts_ = rclcpp::Time(0, 0, RCL_SYSTEM_TIME);
       mapping_paused_.store(false);
       publishCruiseCmd(0.0, 0.0);
       RCLCPP_WARN(get_logger(), "[急停] 建图巡航已终止，恢复后需重新调用 start_mapping_cruise");

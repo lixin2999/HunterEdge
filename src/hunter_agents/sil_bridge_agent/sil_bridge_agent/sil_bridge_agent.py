@@ -298,6 +298,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_start_retry_interval_s": 1.0,
     "auto_start_service_timeout_s": 5.0,
     "standby_log_interval_s": 30.0,   # 无会话待命心跳周期（秒），<=0 关闭
+    # ── 重流异步发布（V0.5.6）──
+    # 点云/彩色图/深度图（大 payload 解码 + ROS publish）从 Kafka 消费线程移出到
+    # 独立发布线程：现场（2026-12-24）消费线程被重流占住 ~1s → 控制帧回传的
+    # sim_ts/step_id 冻结 → 仿真端 sim_lag 看门狗反复强刹。session.note_sensor 与
+    # 限频仍留在消费线程（控制帧时钟权威不被拖慢），仅 decode+publish 异步。
+    # 内置默认 False（裸调用 on_message 的单测路径不变），YAML 开 true。
+    "async_heavy_publish": False,
 }
 
 
@@ -376,6 +383,15 @@ class SilBridgeAgent:
         self._send_errors = 0
         self._publish_errors = 0
         self._stale_logged = False
+
+        # ── 重流异步发布（V0.5.6）──
+        # _heavy_pending 按流只保留最新一帧（旧帧被覆盖计入 telemetry drop），
+        # worker 在独立线程里 decode + publish，消费线程不再被重流解码阻塞。
+        self._tls = threading.local()          # 每线程的帧时钟覆盖（_stamp 用）
+        self._heavy_lock = threading.Lock()
+        self._heavy_cond = threading.Condition(self._heavy_lock)
+        self._heavy_pending: Dict[str, Any] = {}
+        self._heavy_worker_started = False
 
         # ── SIL 数据处理明细（V0.3.6）──
         # telemetry 记录「Kafka 到达 → 解码 → ROS 发布」三层计数；
@@ -581,7 +597,8 @@ class SilBridgeAgent:
         tf2 判「data from the past」整轮丢弃。
         仿真时刻与墙钟的对照另经 ``wall_ts_ns``/``sim_ts`` 在链路诊断里透出。
         """
-        sim_ts = self._frame_sim_ts
+        # V0.5.6：重流异步发布线程自带帧时钟（thread-local 覆盖），避免读到消费线程刚更新的其它帧时钟
+        sim_ts = getattr(self._tls, "frame_sim_ts", self._frame_sim_ts)
         if (self.clock_source == "sim"
                 or bool(self.config.get("use_sim_time", False))) and sim_ts is not None:
             from builtin_interfaces.msg import Time  # noqa: PLC0415  惰性导入
@@ -784,6 +801,8 @@ class SilBridgeAgent:
         #   Kafka 静默收不到帧（ACL、偏移、主题都得排查一遍却也查不出来），
         #   实为消费循环从未跑过一次，整场 control_received=0。
         self.running = True
+        if bool(cfg.get("async_heavy_publish", False)):
+            self._start_heavy_worker()
         threading.Thread(target=self.kafka_loop, name="sil-sensor", daemon=True).start()
         threading.Thread(target=self.producer_loop, name="sil-producer", daemon=True).start()
         threading.Thread(target=self.watchdog_loop, name="sil-watchdog", daemon=True).start()
@@ -1819,6 +1838,12 @@ class SilBridgeAgent:
         # V0.3.6：准入通过 → 记一帧「到达」，与随后的「发布」凑成一条完整流水，
         #   二者之差就是「解码失败/尺寸不符」被丢的量。
         self.telemetry.note_recv(stream, now)
+        # V0.5.6：重流（点云/彩色图/深度图）解码+publish 交独立线程，消费线程只做
+        # 时钟/限频/入槽，避免重流解码占住消费循环导致控制帧 sim_ts 冻结。
+        if (bool(self.config.get("async_heavy_publish", False))
+                and stream in self._HEAVY_STREAMS):
+            self._enqueue_heavy(stream, payload, meta, self._frame_sim_ts)
+            return
         try:
             if stream == STREAM_LIDAR:
                 published = self._publish_lidar(payload, meta)
@@ -1838,6 +1863,71 @@ class SilBridgeAgent:
             return
         if published:
             self.telemetry.note_pub(stream)
+
+    _HEAVY_STREAMS = (STREAM_LIDAR, STREAM_RGB, STREAM_DEPTH)
+
+    def _start_heavy_worker(self) -> None:
+        """启动重流异步发布线程（V0.5.6，幂等）。"""
+        with self._heavy_lock:
+            if self._heavy_worker_started:
+                return
+            self._heavy_worker_started = True
+        threading.Thread(
+            target=self.heavy_publish_loop, name="sil-heavy-pub", daemon=True).start()
+
+    def _enqueue_heavy(self, stream: str, payload: bytes, meta: Dict[str, Any],
+                       frame_sim_ts: Optional[float]) -> None:
+        """按流只保留最新一帧入槽；被覆盖的旧帧计入 telemetry/session drop。"""
+        meta_copy = dict(meta) if isinstance(meta, dict) else {}
+        with self._heavy_cond:
+            replaced = self._heavy_pending.get(stream) is not None
+            self._heavy_pending[stream] = (payload, meta_copy, frame_sim_ts)
+            self._heavy_cond.notify()
+        if replaced:
+            self.telemetry.note_drop(stream, "异步发布覆盖")
+            self.session.note_drop(stream)
+
+    def heavy_publish_loop(self) -> None:
+        """重流发布线程（V0.5.6）：从槽里取最新帧 decode+publish，不阻塞消费线程。"""
+        while self.running or self._heavy_has_pending():
+            item: Optional[Any] = None
+            with self._heavy_cond:
+                if not self._heavy_pending and self.running:
+                    self._heavy_cond.wait(timeout=0.2)
+                if self._heavy_pending:
+                    stream = next(iter(self._heavy_pending))
+                    item = (stream,) + self._heavy_pending.pop(stream)
+            if item is None:
+                continue
+            stream, payload, meta, frame_sim_ts = item
+            self._tls.frame_sim_ts = frame_sim_ts
+            try:
+                self._publish_heavy(stream, payload, meta)
+            finally:
+                self._tls.frame_sim_ts = None
+
+    def _heavy_has_pending(self) -> bool:
+        with self._heavy_lock:
+            return bool(self._heavy_pending)
+
+    def _publish_heavy(self, stream: str, payload: bytes, meta: Dict[str, Any]) -> bool:
+        """发布单帧重流（调用方为 heavy_publish_loop 或直调单测）。"""
+        try:
+            if stream == STREAM_LIDAR:
+                published = self._publish_lidar(payload, meta)
+            elif stream == STREAM_RGB:
+                published = self._publish_rgb(payload, meta)
+            elif stream == STREAM_DEPTH:
+                published = self._publish_depth(payload, meta)
+            else:
+                published = False
+        except Exception as exc:  # noqa: BLE001  单流发布失败不阻断其它流
+            self._publish_errors += 1
+            logger.warning("SIL 发布失败（stream=%s）：%s", stream, exc)
+            return False
+        if published:
+            self.telemetry.note_pub(stream)
+        return published
 
     def _note_drop(self, stream: str, reason: str, detail: str = "") -> None:
         """一帧解码/装配失败：计入明细 + 单流限频告警（V0.3.6）。

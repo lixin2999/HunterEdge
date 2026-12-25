@@ -489,6 +489,8 @@ private:
   //   车端随后永久丢会话。实车零影响：默认 0 = 不发（保持原「非巡航态静默」语义）。
   double mapping_idle_cmd_hz_{0.0};
   double cruise_odom_timeout_{1.0};      // /Odometry 超时（s），超时停车
+  // V0.5.6：航点长时间无进展（dist 不再减小）脱困阈值（s），<=0 关闭
+  double cruise_stall_timeout_s_{8.0};
 
   // ---- V0.1.29 建图模式遥控执行桥参数 ----
   // 建图模式下 safety_guard 未启动（避免与巡航双写 /cmd_vel），遥控执行桥下沉到
@@ -502,8 +504,12 @@ private:
   // ---- 建图模式自动巡航状态 ----
   bool cruise_active_{false};            // 巡航已启动（start 服务触发）
   bool cruise_cmd_published_{false};     // 本轮巡航是否发过指令（停止时补一帧零速）
+  bool cruise_completed_{false};         // V0.5.6：全部航点已到达/处理完（完成态幂等，重复 start 不重启）
   rclcpp::Time cruise_obstacle_wait_start_{0, 0, RCL_SYSTEM_TIME};
   bool cruise_obstacle_wait_{false};
+  // V0.5.6：当前航点近期最小距离与刷新时刻（长时间无进展 → 判定不可达跳过）
+  double cruise_best_dist_{-1.0};
+  rclcpp::Time cruise_best_dist_ts_{0, 0, RCL_SYSTEM_TIME};
 
   // ---- goal 发送时间（超时检测） ----
   rclcpp::Time goal_send_time_;

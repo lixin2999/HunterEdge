@@ -8431,6 +8431,178 @@ sudo systemctl start hunter-edge
 - `sil_bridge_params.yaml`：头注版本联动（V0.5.5 / HunterSim V3.12.8，注明新增 `idle_discovery_interval_s`）。
 - HunterCore：`release.md` 新增 V1.30.5 配套复验条目（无契约变更）。
 
+## V0.5.6（Date：2026-12-24）
+
+**真 SIL「走一步停一步」与「行人过后胡乱行驶」全量修复车端侧：重流异步发布 `async_heavy_publish`、`auto_mission` 完成态幂等 + 不可达航点脱困 + stop 清完成态、`hunter_sil_up.sh` ③ 接受自动巡航已启动**——配套 HunterCore V1.30.6 / HunterSim V3.12.9。本版为**修复（修订号递增）**：新增 1 个 YAML 键 `async_heavy_publish`（`DEFAULT_CONFIG` 默认 false，部署 `sil_bridge_params.yaml` 置 true）；`auto_mission` 新增参数 `cruise_stall_timeout_s`（默认 8.0）；不新增/修改 ROS 话题/消息/服务、不改 Kafka 契约。
+
+### 一、变更
+
+1. **重流异步发布（`sil_bridge_agent.py` / `sil_bridge_params.yaml`）**：
+   - `DEFAULT_CONFIG` 新增 `async_heavy_publish: false`（部署 YAML 置 `true`）；开启后 lidar/rgb/depth 三流的 decode+publish 移入独立 worker 线程 `heavy_publish_loop`，消费线程只保留入槽/限频/`note_sensor`，控制回传帧 `sim_ts` 不再被重流 decode+publish 阻塞冻结（现场仿真端同轮 148 次 `active -> sim_lag` 首判强刹 → 「走一步停一步」的根因）。
+   - 重流采用「同流仅保留最新帧」覆盖语义（`_enqueue_heavy`），被覆盖帧计入 `异步发布覆盖` 丢弃（`telemetry.note_drop` + `session.note_drop`）；thread-local `_tls.frame_sim_ts` 保证异步发布时 ROS stamp 仍取所在帧 `sim_ts`。
+2. **`auto_mission` 完成态幂等与脱困（`auto_mission_node.{hpp,cpp}`）**：
+   - `startCruiseCallback` 在完成态（`cruise_completed_`）+ 同航点重复调用幂等返回 success，不重启巡航（旧版把 `current_wp_idx_` 归零 → 掉头开回 wp#0 → 目标落在最小转弯圆内原地绕圈 92s）；
+   - `stopCruiseCallback` 无 active 时也清完成态（返「完成态已清除（可重新 start_mapping_cruise 从头跑）」）；
+   - `cruiseControlStep` 新增不可达/stall 脱困：航点位于车后半区且已在最小转弯圆内侧（`aerr > 60°` 且 `dist < cruise_min_turn_radius`）或连续 `cruise_stall_timeout_s`（默认 8.0s）无进展 → 跳过该点，末点则完成停车（修行人通过后绕最小转弯圆原地打转）。
+3. **脚本判读（`hunter_sil_up.sh`）**：③ 等待循环新增接受当轮日志「自动巡航已启动」判为桥接成功（不兜底双发 start）。
+4. **单测**：sil_bridge **246→251 passed**（`test_sil_bridge_node.py` +5 `async_heavy_publish`：默认关/YAML 开、开关关内联发布、开关开异步发布、覆盖丢弃计数、stamp 取帧时钟）。
+
+### 二、验证
+
+| 项 | 命令 | 结果 |
+|----|------|------|
+| 车端单测 | `pytest src/hunter_agents/sil_bridge_agent/test -q` / `pytest src/hunter_bringup/test -q` | sil_bridge **251 passed**（V0.5.5 基线 246 + 5 新增）/ hunter_bringup **4 passed** |
+| 静态检查 | `ruff check --select E,F,W --line-length 120` | 改动/新增 py 文件 **0 告警** |
+| 仿真端配套 | HunterSim `pytest tests -q --ignore=tests\performance` | **2163 passed**（V3.12.8 基线 2152 + 11 新增 `tests/test_v3129_sil_loop_fixes.py`） |
+| 平台配套 | HunterCore `scripts/verify_data_layer.py` / `scripts/verify_infra.py` | **37 项通过 / 全部通过**（本版无契约/DDL 变更） |
+
+### 三、未闭环（如实标注）
+
+- 本机 Windows 无 ROS2/colcon：`colcon build` 未重编、真 SIL 实机复测待 Jetson 现场执行。
+- 验收锚点（待现场确认）：`SIL 数据｜` 明细无 `异步发布覆盖` 暴涨、到达间隔不再出现 10s 级抖动；控制帧 `sim_ts` 连续无冻结（仿真端 `sim_lag` 不再同轮百余次）；巡航完成后重复 start 不重启；行人通过后不再原地打转、沿航点续跑至终点；`hunter_sil_up.sh` ③ 无兜底双发。
+
+### 四、部署
+
+#### 4.1 车端实机（Jetson，`agilex@agilex:~/HunterEdge`）详细步骤
+
+> 适用：车端已部署 V0.5.5（或更早），需升级到 V0.5.6 做真 SIL 复测。`auto_mission` 是 C++，**必须干净重编**；`sil_bridge_agent` 为纯 Python（`--symlink-install` 即生效）；`hunter_sil_up.sh` 从源码树直接运行，改完无需编译。全程约 5 分钟，需在**停掉实车自动驾驶**的前提下执行。
+
+**步骤 1：先停掉上一轮 SIL 栈（先停再编，避免旧二进制/残留桥接抢占分区）**
+
+- 若上一轮 `hunter_sil_up.sh` 仍在终端前台运行：在原终端按 `Ctrl+C`（脚本 trap 会优雅收掉 `ros2 launch` 与 `sil_bridge` 并补零速帧）。
+- 若在 tmux/后台/nohup 里跑：`pkill -INT -f hunter_sil_up.sh`，等 5s；再确认 `pgrep -af 'hunter_sil\.launch\.py|sil_bridge_node|sil_bridge_agent'` 无输出。
+- 若现场启用过 systemd 常驻单元：`sudo systemctl stop sil-bridge`（该单元 `Restart=on-failure`，杀进程 5s 后会自愈重启并抢占同一分区，必须停单元；脚本 ⓪a 也会尝试停它，非 root 时需手工执行）。
+
+**步骤 2：同步车端代码到 `~/HunterEdge`**
+
+```bash
+cd ~/HunterEdge
+git status --short          # 若用 git 同步：先确认无本地冲突改动（有则先暂存/处理）
+git pull --ff-only          # 若现场以离线包/rsync 同步，改为覆盖对应文件后继续
+# 同步后必须做下面三条校验（不通过说明代码未同步到位）：
+grep -n '^async_heavy_publish' src/hunter_agents/sil_bridge_agent/config/sil_bridge_params.yaml
+#   期望：async_heavy_publish: true（V0.5.6 新增键）
+grep -n 'cruise_stall_timeout_s' src/auto_mission/src/auto_mission_node.cpp | head -3
+#   期望：命中 declare_parameter("cruise_stall_timeout_s", 8.0) 等行
+git log --oneline -1        # 记下当前 commit（若非 git 同步，记录本次同步的来源/时间），用于回滚对照
+```
+
+**步骤 3：预检脚本与参数文件（不通过就别编译）**
+
+```bash
+bash -n src/hunter_bringup/scripts/hunter_sil_up.sh
+# 期望：无输出、退出码 0（行尾须仍为 LF；若报错先查是否被 Windows/编辑工具写坏）
+grep -n '^async_heavy_publish' src/hunter_agents/sil_bridge_agent/config/sil_bridge_params.yaml
+# 期望：async_heavy_publish: true
+```
+
+**步骤 4：清理旧构建并重编两端（`auto_mission` 必须干净重编）**
+
+```bash
+cd ~/HunterEdge
+rm -rf build/auto_mission install/auto_mission
+colcon build --symlink-install --packages-select sil_bridge_agent auto_mission
+# 期望：Summary: 2 packages finished；auto_mission 编译耗时应明显变长（真编译），
+#       若 auto_mission 只 1~2s 就 Finished → mtime 命中旧目标，确认上面 rm 已执行后重来。
+```
+
+> `hunter_bringup` 本次未改（`hunter_sil_up.sh` 从源码树直接运行、`hunter_sil.launch.py` 未改），无需重编；若现场此前不是 `--symlink-install` 安装（或不确定），把 `hunter_bringup` 一并加入 `--packages-select` 即可。
+
+**步骤 5：验证新代码确实进了二进制 / 安装树（防「编了但跑的还是旧行为」）**
+
+```bash
+strings install/auto_mission/lib/auto_mission/auto_mission_node | grep -c 'cruise_stall_timeout_s'
+# 期望：≥ 1（V0.5.6 新增参数已入二进制）
+strings install/auto_mission/lib/auto_mission/auto_mission_node | grep -c '保持完成态不重启'
+# 期望：≥ 1（V0.5.6 完成态幂等返回文案已入二进制）
+grep -n '^async_heavy_publish' install/sil_bridge_agent/share/sil_bridge_agent/config/sil_bridge_params.yaml
+# 期望：async_heavy_publish: true（symlink-install 下指向源码树同一份 YAML）
+```
+
+**步骤 6：确认 launch 实际读取的参数文件已开到开关**
+
+`hunter_sil.launch.py` 的 `sil_params_file` 默认取 `HUNTER_SIL_CONFIG`（若 shell 里 export 过），否则取 `install/sil_bridge_agent/share/sil_bridge_agent/config/sil_bridge_params.yaml`。
+
+```bash
+echo "HUNTER_SIL_CONFIG=${HUNTER_SIL_CONFIG:-<unset>}"   # 期望 <unset>（走 install share 默认路径）
+# 起栈后（步骤 7）再核对桥接实际 --config 路径：
+#   pgrep -af sil_bridge_node          # 行内应含 --config .../sil_bridge_params.yaml
+#   对该路径 grep '^async_heavy_publish'  # 期望 async_heavy_publish: true
+```
+
+> ⚠ 若现场曾把参数改到 `/etc/hunter/sil_bridge_params.yaml`（`HUNTER_SIL_CONFIG` 指向它，或绕过 launch 直跑桥接），**必须在该文件补 `async_heavy_publish: true`**；不补则该文件缺键 → 回落 `DEFAULT_CONFIG` 的 false，重流仍在消费线程内联发布，问题不收敛（`SIL 数据｜` 仍会出现 10s 级到达间隔）。
+
+**步骤 7：刷新环境并起栈（常驻待命）**
+
+```bash
+cd ~/HunterEdge
+source install/setup.bash
+bash src/hunter_bringup/scripts/hunter_sil_up.sh
+# 期望：⓪ 常驻待命 → ① 栈已起 → （仿真端下发新场景/或已在跑）② 会话已建立 →
+#       「③ 巡航已发起（第 1 次尝试）」（V0.5.6 起接受桥接「自动巡航已启动」，
+#       不应再出现脚本兜底的第二次 start）。
+# 日志文件：/tmp/hunter_sil_up.log（Ctrl+C 优雅退出）
+```
+
+**步骤 8：现场验收（SIL 运行期间及整轮结束后）**
+
+```bash
+# ① 车端流明细健康（V0.5.6 重流异步发布落地判据）
+grep 'SIL 数据｜' /tmp/hunter_sil_up.log | tail -10
+#   期望：五条流「收≈发、丢=0 或少量」；窗口内「间隔≤」不再出现 10s 级；
+#         下行「发送失败=0 投递失败=0」。
+grep -c '异步发布覆盖' /tmp/hunter_sil_up.log   # 少量可接受；持续暴涨说明重流仍积压
+
+# ② 仿真端同步取证（仿真机）：同轮 active -> sim_lag 次数应远低于 V0.5.5 的 148 次
+#    grep -c 'sim_lag' <仿真端当轮日志>
+
+# ③ 完成态幂等 / 不可达脱困锚点（跑完一轮后）
+grep -nE '保持完成态不重启|完成态已清除|不可达/无进展|末点不可达跳过' /tmp/hunter_sil_up.log
+#   期望：行人通过/到达终点后不再原地绕圈；重复 start 打「保持完成态不重启」，不再掉头开回 wp#0。
+ros2 param get /auto_mission_node cruise_stall_timeout_s   # 期望：Double value is: 8.0
+```
+
+> 验收通过后会看到：`/cmd_vel` ≈20Hz 且 `[巡航] 目标[...]` 持续推进；仿真端 `sim_lag` 计数显著下降；车端 ③ 只发起一次（无兜底双发）。
+
+**步骤 9：回滚（若现场异常）**
+
+```bash
+# 回退到 V0.5.5 对应代码（git：checkout 步骤 2 记录的 V0.5.5 commit/tag；
+# 非 git：按现场备份回退 auto_mission_node.{hpp,cpp}、sil_bridge_agent.py、
+#         sil_bridge_params.yaml、test_sil_bridge_node.py、hunter_sil_up.sh）
+cd ~/HunterEdge
+rm -rf build/auto_mission install/auto_mission
+colcon build --symlink-install --packages-select sil_bridge_agent auto_mission
+source install/setup.bash
+bash src/hunter_bringup/scripts/hunter_sil_up.sh
+```
+
+> 回滚无需改 `sil_bridge_params.yaml`（多出的 `async_heavy_publish: true` 在 V0.5.5 中被忽略，无害）；无数据/配置迁移，无数据库或 Kafka 契约变更。
+
+#### 4.2 仿真机
+
+- 配套升级 HunterSim 3.12.9：`git pull` → `uv pip install -e .` → `huntersim down && huntersim up`；`huntersim version` 应为 `3.12.9`（无新增环境变量，`sim_lag_confirm_s` 默认 1.0 可用 `EDGE_LINK_SIM_LAG_CONFIRM_S` 覆盖）。
+
+#### 4.3 平台
+
+- 无动作（HunterCore V1.30.6 无契约变更，无需重建镜像/重放 DDL/重下发 ConfigMap）。
+
+
+### 五、兼容性
+
+- 新增 1 个 YAML 键 `async_heavy_publish`（缺省取 `DEFAULT_CONFIG` false，旧 YAML 不写亦可，行为与 V0.5.5 一致）；
+- `cruise_stall_timeout_s` 默认 8.0s，旧 YAML 不写亦可（<=0 关闭 stall 判据）；
+- 不新增/修改 ROS 话题、消息、服务，不改 Kafka 契约。
+- 回滚：回退 V0.5.5 代码重新 `colcon build` 即恢复；无数据/配置迁移（`async_heavy_publish` 键保留无害）。
+
+### 六、文档同步
+
+- `README.md`：版本头 V2.71/V0.5.6（置顶 V0.5.6 要点，原 V0.5.5 保留）。
+- `User_Manual.md`：版本头 V2.71/V0.5.6 与 V0.5.6 现场可见变化。
+- `Deployment_Guide.md`：版本头/关联文档（V2.71、release.md V0.0.1~V0.5.6）与 V2.71 相对 V2.70 主要变化。
+- `sil_bridge_params.yaml`：头注版本联动（V0.5.6 / HunterSim V3.12.9，注明新增 `async_heavy_publish: true`）。
+- HunterCore：`release.md` 新增 V1.30.6 配套复验条目（无契约变更）。
+
 
 
 
