@@ -8480,8 +8480,8 @@ cd ~/HunterEdge
 git status --short          # 若用 git 同步：先确认无本地冲突改动（有则先暂存/处理）
 git pull --ff-only          # 若现场以离线包/rsync 同步，改为覆盖对应文件后继续
 # 同步后必须做下面三条校验（不通过说明代码未同步到位）：
-grep -n '^async_heavy_publish' src/hunter_agents/sil_bridge_agent/config/sil_bridge_params.yaml
-#   期望：async_heavy_publish: true（V0.5.6 新增键）
+grep -nE '^[[:space:]]+async_heavy_publish:' src/hunter_agents/sil_bridge_agent/config/sil_bridge_params.yaml
+#   期望：150:    async_heavy_publish: true（V0.5.6 新增键；在 ros__parameters 块内，有 4 空格缩进，切勿用 '^async_heavy_publish' 顶格匹配）
 grep -n 'cruise_stall_timeout_s' src/auto_mission/src/auto_mission_node.cpp | head -3
 #   期望：命中 declare_parameter("cruise_stall_timeout_s", 8.0) 等行
 git log --oneline -1        # 记下当前 commit（若非 git 同步，记录本次同步的来源/时间），用于回滚对照
@@ -8492,8 +8492,8 @@ git log --oneline -1        # 记下当前 commit（若非 git 同步，记录�
 ```bash
 bash -n src/hunter_bringup/scripts/hunter_sil_up.sh
 # 期望：无输出、退出码 0（行尾须仍为 LF；若报错先查是否被 Windows/编辑工具写坏）
-grep -n '^async_heavy_publish' src/hunter_agents/sil_bridge_agent/config/sil_bridge_params.yaml
-# 期望：async_heavy_publish: true
+grep -nE '^[[:space:]]+async_heavy_publish:' src/hunter_agents/sil_bridge_agent/config/sil_bridge_params.yaml
+# 期望：150:    async_heavy_publish: true（键带 4 空格缩进，不要用 '^async_heavy_publish'）
 ```
 
 **步骤 4：清理旧构建并重编两端（`auto_mission` 必须干净重编）**
@@ -8515,8 +8515,8 @@ strings install/auto_mission/lib/auto_mission/auto_mission_node | grep -c 'cruis
 # 期望：≥ 1（V0.5.6 新增参数已入二进制）
 strings install/auto_mission/lib/auto_mission/auto_mission_node | grep -c '保持完成态不重启'
 # 期望：≥ 1（V0.5.6 完成态幂等返回文案已入二进制）
-grep -n '^async_heavy_publish' install/sil_bridge_agent/share/sil_bridge_agent/config/sil_bridge_params.yaml
-# 期望：async_heavy_publish: true（symlink-install 下指向源码树同一份 YAML）
+grep -nE '^[[:space:]]+async_heavy_publish:' install/sil_bridge_agent/share/sil_bridge_agent/config/sil_bridge_params.yaml
+# 期望：150:    async_heavy_publish: true（symlink-install 下指向源码树同一份 YAML；键带 4 空格缩进）
 ```
 
 **步骤 6：确认 launch 实际读取的参数文件已开到开关**
@@ -8527,7 +8527,7 @@ grep -n '^async_heavy_publish' install/sil_bridge_agent/share/sil_bridge_agent/c
 echo "HUNTER_SIL_CONFIG=${HUNTER_SIL_CONFIG:-<unset>}"   # 期望 <unset>（走 install share 默认路径）
 # 起栈后（步骤 7）再核对桥接实际 --config 路径：
 #   pgrep -af sil_bridge_node          # 行内应含 --config .../sil_bridge_params.yaml
-#   对该路径 grep '^async_heavy_publish'  # 期望 async_heavy_publish: true
+#   对该路径 grep -nE '^[[:space:]]+async_heavy_publish:'  # 期望 async_heavy_publish: true
 ```
 
 > ⚠ 若现场曾把参数改到 `/etc/hunter/sil_bridge_params.yaml`（`HUNTER_SIL_CONFIG` 指向它，或绕过 launch 直跑桥接），**必须在该文件补 `async_heavy_publish: true`**；不补则该文件缺键 → 回落 `DEFAULT_CONFIG` 的 false，重流仍在消费线程内联发布，问题不收敛（`SIL 数据｜` 仍会出现 10s 级到达间隔）。
@@ -8602,6 +8602,54 @@ bash src/hunter_bringup/scripts/hunter_sil_up.sh
 - `Deployment_Guide.md`：版本头/关联文档（V2.71、release.md V0.0.1~V0.5.6）与 V2.71 相对 V2.70 主要变化。
 - `sil_bridge_params.yaml`：头注版本联动（V0.5.6 / HunterSim V3.12.9，注明新增 `async_heavy_publish: true`）。
 - HunterCore：`release.md` 新增 V1.30.6 配套复验条目（无契约变更）。
+
+
+## V0.5.7（Date：2026-12-25）
+
+**`auto_mission` 构建修复（`CMakeLists.txt` 的 `launch` 目录改条件安装）**——配套基线不变：HunterCore V1.30.6 / HunterSim V3.12.9。本版为**修复（修订号递增）**，不新增/修改 ROS 话题/消息/服务/参数，不改 Kafka 契约，不改变 `auto_mission_node` 运行时行为，单测基线保持 251 passed。
+
+### 一、问题与根因
+
+2026-12-25 现场按 V0.5.6 部署步骤 4 干净重编（`rm -rf build/auto_mission install/auto_mission && colcon build --symlink-install --packages-select sil_bridge_agent auto_mission`）时 `sil_bridge_agent` 2.52s 成功、`auto_mission` 1min 后失败：
+
+```
+ament_cmake_symlink_install_directory() can't find
+  '/home/agilex/HunterEdge/src/auto_mission/launch'
+```
+
+根因：`src/auto_mission/CMakeLists.txt` 的 `install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})` 要求 `src/auto_mission/launch` 存在，但该目录**从未纳入仓库跟踪**（`git log -- src/auto_mission/launch` 为空；`src/auto_mission/` 只有 `config/ include/ scripts/ src/`），本包无自带 launch——真 SIL / 自驾启动编排全部在 `hunter_bringup/launch`。旧构建里 `install/auto_mission` 残留使之未暴露，`rm -rf build/auto_mission install/auto_mission` 干净重编后 install 阶段必失败。
+
+### 二、变更内容
+
+1. **`src/auto_mission/CMakeLists.txt`**：
+   - `install(DIRECTORY launch config ...)` 拆为 `install(DIRECTORY config ...)`（必装）+ `if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/launch) install(DIRECTORY launch ...) endif()`（本地存在才装，兼容现场自建未跟踪 launch）。
+   - 其余目标/依赖/安装规则（`auto_mission_node`、三个 Python 工具、`include/`）逐字未变。
+
+### 三、验证
+
+1. 本机（Windows 无 ROS2/colcon）：仅静态校验 CMake `install(...)`/`if(...)/endif()` 配对与行尾 LF；未执行 `colcon build`。
+2. 现场复验命令（直接重跑步骤 4 原命令即可，无需再 `rm -rf`）：
+   - `colcon build --symlink-install --packages-select sil_bridge_agent auto_mission` → `Summary: 2 packages finished`；
+   - 步骤 5：`strings install/auto_mission/lib/auto_mission/auto_mission_node | grep -c 'cruise_stall_timeout_s'` ≥1、`grep -c '保持完成态不重启'` ≥1；
+   - `ls install/auto_mission/share/auto_mission/` 含 `config/`（有本地 launch 时另有 `launch/`）。
+
+### 四、部署
+
+- 现场（Jetson）：`cd ~/HunterEdge && git pull --ff-only` 后直接重跑 `colcon build --symlink-install --packages-select sil_bridge_agent auto_mission`（V0.5.6 步骤 4~5），其余步骤 6~9 不变；`sil_bridge_agent` 无改动也可只编 `auto_mission`（`--packages-select auto_mission`）。
+- 仿真机 / 平台：无动作。
+
+### 五、兼容性
+
+- 纯构建系统修复，无运行时行为/参数/话题/服务变更；`auto_mission_node` 编译产物与 V0.5.6 一致。
+- 回滚：恢复 `src/auto_mission/CMakeLists.txt` 原 3 行（`install(DIRECTORY launch config ...)`）即回到 V0.5.6 构建（需 `src/auto_mission/launch` 存在才能编过）。
+
+### 六、文档同步
+
+- `README.md`：版本头 V2.72/V0.5.7（置顶 V0.5.7 要点，原 V0.5.6 降为上一版保留）。
+- `User_Manual.md`：版本头 V2.72/V0.5.7。
+- `Deployment_Guide.md`：版本头/关联文档（V2.72、release.md V0.0.1~V0.5.7）与 V2.72 相对 V2.71 主要变化。
+- `release.md`：同时修正 V0.5.6 部署步骤 4 处 `async_heavy_publish` 校验命令（键在 `ros__parameters` 内 4 空格缩进，`grep '^async_heavy_publish'` 顶格匹配恒不命中，改为 `grep -nE '^[[:space:]]+async_heavy_publish:'`）。
+- HunterSim / HunterCore：不涉及（无跨仓功能/契约变更，配套基线不变）。
 
 
 

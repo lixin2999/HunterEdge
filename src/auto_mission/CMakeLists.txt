@@ -82,9 +82,18 @@ install(PROGRAMS
 # ============================================================
 # 资源目录
 # ============================================================
-install(DIRECTORY launch config
+# V0.5.7：launch 目录从未纳入仓库跟踪（auto_mission 无自带 launch，启动编排在 hunter_bringup/launch），
+# 无条件下 install(DIRECTORY launch ...) 会在 colcon build --symlink-install 的 install 阶段报
+# "ament_cmake_symlink_install_directory() can't find .../auto_mission/launch" 失败。
+# 改为 config 必装 + launch 仅在本地存在时安装（兼容现场自建未跟踪 launch）。
+install(DIRECTORY config
   DESTINATION share/${PROJECT_NAME}
 )
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/launch)
+  install(DIRECTORY launch
+    DESTINATION share/${PROJECT_NAME}
+  )
+endif()
 install(DIRECTORY include/
   DESTINATION include
 )
